@@ -27,7 +27,7 @@ def _get_paddle_ocr(lang: str):
         }
         paddle_lang = paddle_lang_map[lang]
         _paddle_ocrs[lang] = PaddleOCR(
-            use_textline_orientation=True,
+            use_doc_orientation_classify=False, use_doc_unwarping=False, use_textline_orientation=False,
             lang=paddle_lang,
             enable_mkldnn=False,
         )
@@ -140,3 +140,4 @@ if __name__ == "__main__":
     img = sys.argv[1]
     lang = sys.argv[2] if len(sys.argv) > 2 else "ja"
     print(f"[{lang.upper()}] -> {extract_text(img, source_lang=lang)}")
+
