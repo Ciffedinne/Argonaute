@@ -4,13 +4,41 @@ from pathlib import Path
 
 from detector import detect_bubbles
 from ocr import extract_text
-from translator import translate_lines
+from translator import translate_single
+
+
+def _deduplicate_ocr_texts(raw_texts: list[str]) -> list[str]:
+    """Supprime les colonnes de texte dupliquées entre bulles adjacentes.
+    En cas de doublon (>= 2 caractères), le segment est conservé dans la bulle
+    la plus longue et retiré de la bulle voisine où il déborde.
+    """
+    segments_list = [t.split() for t in raw_texts]
+
+    for i in range(len(segments_list) - 1):
+        curr_segs = segments_list[i]
+        next_segs = segments_list[i + 1]
+        if not curr_segs or not next_segs:
+            continue
+
+        curr_len = len("".join(curr_segs))
+        next_len = len("".join(next_segs))
+
+        # Doublons communs entre deux bulles voisines
+        common = {s for s in curr_segs if len(s) >= 2 and s in next_segs}
+        if not common:
+            continue
+
+        if curr_len <= next_len:
+            segments_list[i] = [s for s in curr_segs if s not in common]
+        else:
+            segments_list[i + 1] = [s for s in next_segs if s not in common]
+
+    return [" ".join(segs).strip() for segs in segments_list]
 
 
 def translate_bubble(image_path: str | Path, source_lang: str = "ja") -> dict:
-    """OCR + traduction d'une seule bulle déjà découpée."""
     raw_text = extract_text(image_path, source_lang=source_lang)
-    translated = translate_lines([raw_text], source_lang=source_lang)[0] if raw_text else ""
+    translated = translate_single(raw_text, source_lang=source_lang) if raw_text else ""
     return {
         "image": str(image_path),
         "source_lang": source_lang,
@@ -24,14 +52,22 @@ def translate_page(
     source_lang: str = "ja",
     output_dir: str | Path = "output/bubbles",
 ) -> list[dict]:
-    """Détecte toutes les bulles d'une page, applique l'OCR et traduit en français."""
     page = Path(page_path)
     bubble_paths = detect_bubbles(page, output_dir=output_dir, source_lang=source_lang)
 
+    # 1. Extraction OCR + déduplication inter-bulles
+    raw_texts = [extract_text(b_path, source_lang=source_lang) for b_path in bubble_paths]
+    raw_texts = _deduplicate_ocr_texts(raw_texts)
+
+    # 2. Traduction bulle par bulle avec le contexte nettoyé
     results: list[dict] = []
-    for idx, b_path in enumerate(bubble_paths, start=1):
-        raw_text = extract_text(b_path, source_lang=source_lang)
-        translated = translate_lines([raw_text], source_lang=source_lang)[0] if raw_text else ""
+    for idx, (b_path, raw_text) in enumerate(zip(bubble_paths, raw_texts), start=1):
+        context = [t for i, t in enumerate(raw_texts) if i != (idx - 1) and t.strip()]
+        translated = (
+            translate_single(raw_text, source_lang=source_lang, context=context)
+            if raw_text
+            else ""
+        )
         entry = {
             "index": idx,
             "image": str(b_path),

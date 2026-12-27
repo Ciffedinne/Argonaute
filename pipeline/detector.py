@@ -110,7 +110,7 @@ def detect_bubbles(
     debug_img = img.copy() if save_debug else None
     draw = ImageDraw.Draw(debug_img) if debug_img is not None else None
 
-    pad = 6
+    pad = 2
     for idx, (x, y, w, h) in enumerate(boxes, start=1):
         x1 = max(0, x - pad)
         y1 = max(0, y - pad)
@@ -148,5 +148,6 @@ if __name__ == "__main__":
     for b in bubbles:
         print(f" - {b}")
     print(f"Aperçu annoté : {page_dir / 'debug_detected.png'}")
+
 
 
