@@ -1,0 +1,33 @@
+@'
+# Environnement virtuel Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Modèles locaux (lourds)
+models/
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.gguf
+*.bin
+
+# Bases de données locales / privées
+databases/vector_db/
+*.sqlite
+*.db
+
+# Fichiers de travail (planches et résultats)
+input/*
+!input/.gitkeep
+output/*
+!output/.gitkeep
+
+# Variables d'environnement & éditeur
+.env
+.vscode/
+.DS_Store
+Thumbs.db
+'@ | Set-Content -Path ".gitignore" -Encoding UTF8
