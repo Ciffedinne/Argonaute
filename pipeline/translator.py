@@ -30,6 +30,15 @@ FEW_SHOTS = {
         "EN: guess this isn't exactly tourist country...\n"
         "FR: Faut croire que c'est pas vraiment un coin touristique..."
     ),
+    "zh": (
+        "Exemples d'adaptation naturelle (chinois -> français manhua) :\n"
+        "ZH: 走吧！\n"
+        "FR: On y va !\n"
+        "ZH: 你疯了吗？\n"
+        "FR: T'es devenu fou ou quoi ?\n"
+        "ZH: 别废话了！\n"
+        "FR: Arrête de blablater !"
+    ),
 }
 
 
@@ -72,19 +81,22 @@ def translate_lines(lines: list[str], source_lang: str = "ja") -> list[str]:
     glossary = load_glossary(source_lang)
     results: list[str] = []
 
-    lang_label = {"ja": "japonais", "ko": "coréen", "en": "anglais"}.get(
-        source_lang, source_lang
-    )
+    lang_label = {
+        "ja": "japonais",
+        "ko": "coréen",
+        "en": "anglais",
+        "zh": "chinois",
+    }.get(source_lang, source_lang)
     examples = FEW_SHOTS.get(source_lang, "")
 
     system_prompt = (
-        f"Tu es un traducteur/adaptateur professionnel de mangas et webtoons ({lang_label} -> français). "
-        "Traduis chaque réplique en français naturel, idiomatique et vivant, tel qu'on le lit dans une vraie bulle de manga.\n"
+        f"Tu es un traducteur/adaptateur professionnel de mangas, manhuas et webtoons ({lang_label} -> français). "
+        "Traduis chaque réplique en français naturel, idiomatique et vivant, tel qu'on le lit dans une vraie bulle de dialogue.\n"
         "Règles strictes :\n"
         "- Évite le mot-à-mot : privilégie les tournures naturelles et le vrai sens des expressions.\n"
-        "- Respecte le niveau de langue et le ton du personnage (familier, argot, contractions comme ～ねー / ～じゃねー).\n"
+        "- Respecte le niveau de langue et le ton du personnage.\n"
         "- Ne rajoute aucun mot inventé, commentaire ni explication.\n"
-        "- Corrige mentalement les petites erreurs d'OCR (mots collés ou points de suspension étranges) avant de traduire.\n"
+        "- Corrige mentalement les petites erreurs d'OCR avant de traduire.\n"
         "- Renvoie uniquement la traduction française, rien d'autre."
     )
     if examples:
@@ -126,5 +138,5 @@ def translate_lines(lines: list[str], source_lang: str = "ja") -> list[str]:
 
 
 if __name__ == "__main__":
-    sample_ja = ["行くぞ！", "せんぱい、待って！"]
-    print("JA -> FR :", translate_lines(sample_ja, source_lang="ja"))
+    sample_zh = ["走吧！", "别废话了！"]
+    print("ZH -> FR :", translate_lines(sample_zh, source_lang="zh"))

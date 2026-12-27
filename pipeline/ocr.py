@@ -20,8 +20,13 @@ def _get_manga_ocr():
 def _get_paddle_ocr(lang: str):
     if lang not in _paddle_ocrs:
         from paddleocr import PaddleOCR
-        # PaddleOCR utilise 'korean' pour le coréen et 'en' pour l'anglais
-        paddle_lang = "korean" if lang == "ko" else "en"
+        # Mapping vers les codes langues de PaddleOCR
+        paddle_lang_map = {
+            "ko": "korean",
+            "en": "en",
+            "zh": "ch",
+        }
+        paddle_lang = paddle_lang_map[lang]
         _paddle_ocrs[lang] = PaddleOCR(
             use_textline_orientation=True,
             lang=paddle_lang,
@@ -31,7 +36,7 @@ def _get_paddle_ocr(lang: str):
 
 
 def extract_text(image_path: str | Path, source_lang: str = "ja") -> str:
-    """Extrait le texte d'une image de bulle découpée (JA / KO / EN)."""
+    """Extrait le texte d'une image de bulle découpée (JA / KO / EN / ZH)."""
     path = Path(image_path)
     if not path.exists():
         raise FileNotFoundError(f"Image introuvable : {path}")
@@ -40,7 +45,7 @@ def extract_text(image_path: str | Path, source_lang: str = "ja") -> str:
         ocr = _get_manga_ocr()
         return ocr(str(path)).strip()
 
-    if source_lang in ("ko", "en"):
+    if source_lang in ("ko", "en", "zh"):
         ocr = _get_paddle_ocr(source_lang)
         lines: list[str] = []
 
@@ -70,7 +75,7 @@ if __name__ == "__main__":
     import sys
 
     if len(sys.argv) < 2:
-        print("Usage : python pipeline/ocr.py <chemin_image> [ja|ko|en]")
+        print("Usage : python pipeline/ocr.py <chemin_image> [ja|ko|en|zh]")
         sys.exit(1)
 
     img = sys.argv[1]
