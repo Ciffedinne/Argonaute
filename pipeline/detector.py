@@ -1,153 +1,138 @@
-﻿from pathlib import Path
-from PIL import Image, ImageDraw
-from huggingface_hub import hf_hub_download
-from ultralytics import YOLO
+﻿import sys
+from pathlib import Path
 
-HF_REPO_ID = "ogkalu/comic-speech-bubble-detector-yolov8m"
-HF_FILENAME = "comic-speech-bubble-detector.pt"
+import cv2
+import numpy as np
 
-_yolo_model = None
+CTD_DIR = Path(__file__).resolve().parent.parent / "vendor" / "comic-text-detector"
+MODEL_PATH = CTD_DIR / "data" / "comictextdetector.pt.onnx"
+
+if str(CTD_DIR) not in sys.path:
+    sys.path.insert(0, str(CTD_DIR))
+
+from inference import TextDetector
+from utils.textmask import REFINEMASK_INPAINT
+
+_detector = None
 
 
-def _get_model() -> YOLO:
-    global _yolo_model
-    if _yolo_model is None:
-        model_path = hf_hub_download(repo_id=HF_REPO_ID, filename=HF_FILENAME)
-        _yolo_model = YOLO(model_path)
-    return _yolo_model
+def _get_detector() -> TextDetector:
+    global _detector
+    if _detector is None:
+        if not MODEL_PATH.exists():
+            raise FileNotFoundError(f"Modèle introuvable : {MODEL_PATH}")
+        _detector = TextDetector(
+            model_path=str(MODEL_PATH),
+            input_size=1024,
+            device="cpu",
+        )
+    return _detector
 
 
-def _filter_nested_boxes(
-    boxes: list[tuple[int, int, int, int]], overlap_ratio: float = 0.7
+def _imread_unicode(path: Path) -> np.ndarray:
+    data = np.fromfile(str(path), dtype=np.uint8)
+    img = cv2.imdecode(data, cv2.IMREAD_COLOR)
+    if img is None:
+        raise ValueError(f"Impossible de lire l'image : {path}")
+    return img
+
+
+def _imwrite_unicode(path: Path, img: np.ndarray) -> None:
+    ext = path.suffix or ".png"
+    ok, buf = cv2.imencode(ext, img)
+    if not ok:
+        raise IOError(f"Impossible d'encoder l'image : {path}")
+    buf.tofile(str(path))
+
+
+def _sort_boxes(
+    boxes: list[tuple[int, int, int, int]],
+    img_h: int,
+    source_lang: str,
 ) -> list[tuple[int, int, int, int]]:
-    """Supprime les petites boîtes majoritairement incluses dans une plus grande."""
-    boxes_sorted = sorted(boxes, key=lambda b: b[2] * b[3], reverse=True)
-    kept: list[tuple[int, int, int, int]] = []
-
-    for box in boxes_sorted:
-        bx, by, bw, bh = box
-        b_area = float(bw * bh)
-        is_nested = False
-
-        for kx, ky, kw, kh in kept:
-            ix1 = max(bx, kx)
-            iy1 = max(by, ky)
-            ix2 = min(bx + bw, kx + kw)
-            iy2 = min(by + bh, ky + kh)
-            inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
-            if b_area > 0 and (inter / b_area) >= overlap_ratio:
-                is_nested = True
-                break
-
-        if not is_nested:
-            kept.append(box)
-
-    return kept
-
-
-def _sort_reading_order(
-    boxes: list[tuple[int, int, int, int]], source_lang: str
-) -> list[tuple[int, int, int, int]]:
-    """Trie les bulles dans l'ordre de lecture.
-    - Japonais (ja) et chinois style manga (zh) : haut -> bas, droite -> gauche.
-    - Anglais (en) et coréen (ko) : haut -> bas, gauche -> droite.
-    """
-    row_threshold = 100
-    boxes_sorted_y = sorted(boxes, key=lambda b: b[1])
-    rows: list[list[tuple[int, int, int, int]]] = []
-
-    for box in boxes_sorted_y:
-        if not rows or abs(box[1] - rows[-1][0][1]) > row_threshold:
-            rows.append([box])
-        else:
-            rows[-1].append(box)
-
-    reverse_x = source_lang in ("ja", "zh")
-    ordered: list[tuple[int, int, int, int]] = []
-    for row in rows:
-        ordered.extend(sorted(row, key=lambda b: b[0], reverse=reverse_x))
-    return ordered
+    """Trie les blocs selon le sens de lecture (RTL pour ja/zh, LTR pour ko/en)."""
+    if not boxes:
+        return []
+    band_h = max(1, int(img_h * 0.22))
+    if source_lang in ("ja", "zh"):
+        # Bandes de haut en bas, puis droite -> gauche
+        return sorted(boxes, key=lambda b: (b[1] // band_h, -((b[0] + b[2]) / 2)))
+    # Bandes de haut en bas, puis gauche -> droite
+    return sorted(boxes, key=lambda b: (b[1] // band_h, (b[0] + b[2]) / 2))
 
 
 def detect_bubbles(
     image_path: str | Path,
     output_dir: str | Path = "output/bubbles",
     source_lang: str = "ja",
-    conf: float = 0.35,
-    save_debug: bool = True,
+    pad: int = 4,
+    min_size: int = 12,
 ) -> list[Path]:
-    """Détecte et découpe les bulles d'une page avec YOLOv8 (sans OpenCV).
-    Chaque page a son propre sous-dossier nommé d'après le fichier image.
-    """
-    img_path = Path(image_path)
-    if not img_path.exists():
-        raise FileNotFoundError(f"Image introuvable : {img_path}")
+    """Détecte les zones de texte via comic-text-detector et sauvegarde les découpes + masque."""
+    page_path = Path(image_path)
+    img = _imread_unicode(page_path)
+    img_h, img_w = img.shape[:2]
 
-    img = Image.open(img_path).convert("RGB")
-    w_img, h_img = img.size
+    detector = _get_detector()
+    _, mask_refined, blk_list = detector(
+        img,
+        refine_mode=REFINEMASK_INPAINT,
+        keep_undetected_mask=True,
+    )
 
-    model = _get_model()
-    results = model.predict(source=img, conf=conf, verbose=False)
+    page_out_dir = Path(output_dir) / page_path.stem
+    page_out_dir.mkdir(parents=True, exist_ok=True)
 
-    boxes: list[tuple[int, int, int, int]] = []
-    if results and results[0].boxes is not None:
-        for xyxy in results[0].boxes.xyxy.cpu().tolist():
-            x1, y1, x2, y2 = [int(v) for v in xyxy]
-            w = x2 - x1
-            h = y2 - y1
-            if w > 10 and h > 10:
-                boxes.append((x1, y1, w, h))
+    # Nettoie les anciennes découpes pour éviter les résidus d'un run précédent
+    for old_file in page_out_dir.glob("bubble_*.png"):
+        old_file.unlink()
 
-    boxes = _filter_nested_boxes(boxes, overlap_ratio=0.35)
-    boxes = _sort_reading_order(boxes, source_lang=source_lang)
+    # Sauvegarde du masque de texte (utile pour l'in-painting)
+    if mask_refined is not None:
+        _imwrite_unicode(page_out_dir / "mask.png", mask_refined)
 
-    out_path = Path(output_dir) / img_path.stem
-    out_path.mkdir(parents=True, exist_ok=True)
-    for old in out_path.glob("bubble_*.png"):
-        old.unlink()
+    raw_boxes: list[tuple[int, int, int, int]] = []
+    for blk in blk_list:
+        x1, y1, x2, y2 = [int(v) for v in blk.xyxy]
+        x1 = max(0, x1 - pad)
+        y1 = max(0, y1 - pad)
+        x2 = min(img_w, x2 + pad)
+        y2 = min(img_h, y2 + pad)
+        if (x2 - x1) >= min_size and (y2 - y1) >= min_size:
+            raw_boxes.append((x1, y1, x2, y2))
 
-    saved_paths: list[Path] = []
-    debug_img = img.copy() if save_debug else None
-    draw = ImageDraw.Draw(debug_img) if debug_img is not None else None
+    sorted_boxes = _sort_boxes(raw_boxes, img_h=img_h, source_lang=source_lang)
 
-    pad = 2
-    for idx, (x, y, w, h) in enumerate(boxes, start=1):
-        x1 = max(0, x - pad)
-        y1 = max(0, y - pad)
-        x2 = min(w_img, x + w + pad)
-        y2 = min(h_img, y + h + pad)
+    debug_img = img.copy()
+    bubble_paths: list[Path] = []
+    for idx, (x1, y1, x2, y2) in enumerate(sorted_boxes, start=1):
+        crop = img[y1:y2, x1:x2]
+        out_path = page_out_dir / f"bubble_{idx:02d}.png"
+        _imwrite_unicode(out_path, crop)
+        bubble_paths.append(out_path)
 
-        crop = img.crop((x1, y1, x2, y2))
-        bubble_file = out_path / f"bubble_{idx:02d}.png"
-        crop.save(bubble_file)
-        saved_paths.append(bubble_file)
+        cv2.rectangle(debug_img, (x1, y1), (x2, y2), (0, 200, 0), 2)
+        cv2.putText(
+            debug_img,
+            str(idx),
+            (x1 + 4, min(img_h - 6, y1 + 22)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 0, 255),
+            2,
+            cv2.LINE_AA,
+        )
 
-        if draw is not None:
-            draw.rectangle([x1, y1, x2, y2], outline=(0, 200, 0), width=3)
-            draw.text((x1 + 6, y1 + 4), str(idx), fill=(255, 0, 0))
-
-    if save_debug and debug_img is not None:
-        debug_file = out_path / "debug_detected.png"
-        debug_img.save(debug_file)
-
-    return saved_paths
+    _imwrite_unicode(page_out_dir / "debug_detected.png", debug_img)
+    print(f"Détecté {len(bubble_paths)} zone(s) -> {page_out_dir}")
+    return bubble_paths
 
 
 if __name__ == "__main__":
-    import sys
-
     if len(sys.argv) < 2:
         print("Usage : python pipeline/detector.py <chemin_page> [ja|ko|en|zh]")
         sys.exit(1)
 
-    page = sys.argv[1]
-    lang = sys.argv[2].lower() if len(sys.argv) > 2 else "ja"
-    bubbles = detect_bubbles(page, source_lang=lang)
-    page_dir = Path("output/bubbles") / Path(page).stem
-    print(f"{len(bubbles)} bulle(s) détectée(s) dans {page}")
-    for b in bubbles:
-        print(f" - {b}")
-    print(f"Aperçu annoté : {page_dir / 'debug_detected.png'}")
-
-
-
+    img_arg = sys.argv[1]
+    lang_arg = sys.argv[2].lower() if len(sys.argv) > 2 else "ja"
+    detect_bubbles(img_arg, source_lang=lang_arg)

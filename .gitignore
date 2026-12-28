@@ -31,3 +31,4 @@ output/*
 .DS_Store
 Thumbs.db
 '@ | Set-Content -Path ".gitignore" -Encoding UTF8
+models/*.onnx

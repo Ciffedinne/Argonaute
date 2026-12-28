@@ -1,10 +1,22 @@
 ﻿import json
+import re
 import sys
 from pathlib import Path
 
 from detector import detect_bubbles
 from ocr import extract_text
 from translator import translate_single
+
+HAS_WORD_CHAR = re.compile(
+    r"[A-Za-zÀ-ÖØ-öø-ÿ\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]"
+)
+
+
+def _is_valid_text(text: str) -> bool:
+    t = text.strip()
+    if not t:
+        return False
+    return bool(HAS_WORD_CHAR.search(t))
 
 
 def _deduplicate_ocr_texts(raw_texts: list[str]) -> list[str]:
@@ -23,7 +35,6 @@ def _deduplicate_ocr_texts(raw_texts: list[str]) -> list[str]:
         curr_len = len("".join(curr_segs))
         next_len = len("".join(next_segs))
 
-        # Doublons communs entre deux bulles voisines
         common = {s for s in curr_segs if len(s) >= 2 and s in next_segs}
         if not common:
             continue
@@ -38,7 +49,11 @@ def _deduplicate_ocr_texts(raw_texts: list[str]) -> list[str]:
 
 def translate_bubble(image_path: str | Path, source_lang: str = "ja") -> dict:
     raw_text = extract_text(image_path, source_lang=source_lang)
-    translated = translate_single(raw_text, source_lang=source_lang) if raw_text else ""
+    translated = (
+        translate_single(raw_text, source_lang=source_lang)
+        if _is_valid_text(raw_text)
+        else ""
+    )
     return {
         "image": str(image_path),
         "source_lang": source_lang,
@@ -59,15 +74,20 @@ def translate_page(
     raw_texts = [extract_text(b_path, source_lang=source_lang) for b_path in bubble_paths]
     raw_texts = _deduplicate_ocr_texts(raw_texts)
 
-    # 2. Traduction bulle par bulle avec le contexte nettoyé
+    # 2. Traduction bulle par bulle (en ignorant le bruit pur / zones vides)
     results: list[dict] = []
+    skipped = 0
     for idx, (b_path, raw_text) in enumerate(zip(bubble_paths, raw_texts), start=1):
-        context = [t for i, t in enumerate(raw_texts) if i != (idx - 1) and t.strip()]
-        translated = (
-            translate_single(raw_text, source_lang=source_lang, context=context)
-            if raw_text
-            else ""
-        )
+        if not _is_valid_text(raw_text):
+            skipped += 1
+            print(f"\n--- Bulle {idx:02d} ({b_path.name}) [IGNORÉE - bruit/vide: {raw_text!r}] ---")
+            continue
+
+        context = [
+            t for i, t in enumerate(raw_texts)
+            if i != (idx - 1) and _is_valid_text(t)
+        ]
+        translated = translate_single(raw_text, source_lang=source_lang, context=context)
         entry = {
             "index": idx,
             "image": str(b_path),
@@ -85,7 +105,9 @@ def translate_page(
         json.dumps(results, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    print(f"\nTerminé : {len(results)} bulle(s) traduite(s) -> {out_json}")
+    print(
+        f"\nTerminé : {len(results)} bulle(s) traduite(s), {skipped} ignorée(s) -> {out_json}"
+    )
     return results
 
 

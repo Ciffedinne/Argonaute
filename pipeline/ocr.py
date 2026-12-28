@@ -1,4 +1,4 @@
-﻿import os
+import os
 from pathlib import Path
 from PIL import Image, ImageEnhance, ImageFilter
 
@@ -37,19 +37,21 @@ def _get_paddle_ocr(lang: str):
     return _paddle_ocrs[lang]
 
 
-def _preprocess_for_paddle(path: Path) -> str:
-    """Agrandit légèrement et renforce le contraste/netteté pour les petites bulles."""
+def _preprocess_for_paddle(path: Path, source_lang: str = "zh") -> str:
+    """Agrandit (x3 en EN pour mieux s?parer les mots, x2 sinon), adoucit le contraste et ajoute une marge blanche."""
     img = Image.open(path).convert("RGB")
     w, h = img.size
-    if max(w, h) < 400:
-        img = img.resize((w * 2, h * 2), Image.Resampling.LANCZOS)
-    img = ImageEnhance.Contrast(img).enhance(1.35)
-    img = img.filter(ImageFilter.SHARPEN)
+    scale = 3 if source_lang == "en" else 2
+    if max(w, h) < 600:
+        img = img.resize((w * scale, h * scale), Image.Resampling.LANCZOS)
+    img = ImageEnhance.Contrast(img).enhance(1.15)
+    pad_px = 16
+    canvas = Image.new("RGB", (img.width + pad_px * 2, img.height + pad_px * 2), (255, 255, 255))
+    canvas.paste(img, (pad_px, pad_px))
 
     tmp_path = path.with_name(f"_tmp_ocr_{path.name}")
-    img.save(tmp_path)
+    canvas.save(tmp_path)
     return str(tmp_path)
-
 
 def _box_metrics(box) -> tuple[float, float, float, float] | None:
     try:
@@ -90,11 +92,16 @@ def extract_text(image_path: str | Path, source_lang: str = "ja") -> str:
 
     if source_lang == "ja":
         ocr = _get_manga_ocr()
-        return ocr(str(path)).strip()
+        img = Image.open(path).convert("RGB")
+        img = ImageEnhance.Contrast(img).enhance(1.3)
+        pad_px = 12
+        canvas = Image.new("RGB", (img.width + pad_px * 2, img.height + pad_px * 2), (255, 255, 255))
+        canvas.paste(img, (pad_px, pad_px))
+        return ocr(canvas).strip()
 
     if source_lang in ("ko", "en", "zh"):
         ocr = _get_paddle_ocr(source_lang)
-        proc_path = _preprocess_for_paddle(path)
+        proc_path = _preprocess_for_paddle(path, source_lang=source_lang)
         items: list[tuple[str, tuple[float, float, float, float]]] = []
         raw_texts: list[str] = []
 
@@ -157,3 +164,5 @@ if __name__ == "__main__":
     img = sys.argv[1]
     lang = sys.argv[2] if len(sys.argv) > 2 else "ja"
     print(f"[{lang.upper()}] -> {extract_text(img, source_lang=lang)}")
+
+
