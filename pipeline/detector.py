@@ -1,4 +1,4 @@
-﻿import sys
+import sys
 from pathlib import Path
 
 import cv2
@@ -12,6 +12,7 @@ if str(CTD_DIR) not in sys.path:
 
 from inference import TextDetector
 from utils.textmask import REFINEMASK_INPAINT
+from mask_utils import harden_mask
 
 _detector = None
 
@@ -87,9 +88,11 @@ def detect_bubbles(
     for old_file in page_out_dir.glob("bubble_*.png"):
         old_file.unlink()
 
-    # Sauvegarde du masque de texte (utile pour l'in-painting)
-    if mask_refined is not None:
-        _imwrite_unicode(page_out_dir / "mask.png", mask_refined)
+    # Sauvegarde du masque de texte solidifi? (utile pour l'in-painting)
+    exclude_path = page_out_dir / "exclude_mask.png"
+    exclude_mask = cv2.imread(str(exclude_path), cv2.IMREAD_GRAYSCALE) if exclude_path.exists() else None
+    hardened_mask = harden_mask(mask_refined, img, blk_list=blk_list, exclude_mask=exclude_mask)
+    _imwrite_unicode(page_out_dir / "mask.png", hardened_mask)
 
     raw_boxes: list[tuple[int, int, int, int]] = []
     for blk in blk_list:
@@ -136,3 +139,37 @@ if __name__ == "__main__":
     img_arg = sys.argv[1]
     lang_arg = sys.argv[2].lower() if len(sys.argv) > 2 else "ja"
     detect_bubbles(img_arg, source_lang=lang_arg)
+
+
+def detect_bubbles_with_boxes(
+    image_path: str | Path,
+    output_dir: str | Path = "output/bubbles",
+    source_lang: str = "ja",
+) -> list[tuple[Path, list[int] | None]]:
+    """Retourne [(bubble_path, [x1, y1, x2, y2]), ...] en s'appuyant sur detect_bubbles + blk_list/mask."""
+    page = Path(image_path)
+    bubble_paths = detect_bubbles(page, output_dir=output_dir, source_lang=source_lang)
+    page_out_dir = Path(output_dir) / page.stem
+    mask_path = page_out_dir / "mask.png"
+
+    boxes: list[list[int]] = []
+    if mask_path.exists():
+        mask = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
+        if mask is not None and np.any(mask > 0):
+            num_labels, _, stats, _ = cv2.connectedComponentsWithStats((mask > 0).astype(np.uint8), connectivity=8)
+            comps = []
+            for lbl in range(1, num_labels):
+                x, y, bw, bh, area = [int(v) for v in stats[lbl]]
+                if area >= 120:
+                    pad_x = max(8, int(bw * 0.15))
+                    pad_y = max(8, int(bh * 0.15))
+                    comps.append([max(0, int(x - pad_x)), max(0, int(y - pad_y)), int(x + bw + pad_x), int(y + bh + pad_y)])
+            # Tri approximatif manga (haut -> bas, puis droite -> gauche par bande)
+            comps.sort(key=lambda b: (b[1] // 140, -b[0]))
+            boxes = comps
+
+    items: list[tuple[Path, list[int] | None]] = []
+    for i, bp in enumerate(bubble_paths):
+        bbox = boxes[i] if i < len(boxes) else None
+        items.append((bp, bbox))
+    return items

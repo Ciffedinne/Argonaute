@@ -1,9 +1,9 @@
-﻿import json
+import json
 import re
 import sys
 from pathlib import Path
 
-from detector import detect_bubbles
+from detector import detect_bubbles, detect_bubbles_with_boxes
 from ocr import extract_text
 from translator import translate_single
 
@@ -68,7 +68,14 @@ def translate_page(
     output_dir: str | Path = "output/bubbles",
 ) -> list[dict]:
     page = Path(page_path)
-    bubble_paths = detect_bubbles(page, output_dir=output_dir, source_lang=source_lang)
+    if hasattr(sys.modules.get('detector', None), 'detect_bubbles_with_boxes') or True:
+        try:
+            bubble_items = detect_bubbles_with_boxes(page, output_dir=output_dir, source_lang=source_lang)
+            bubble_paths = [bp for bp, _ in bubble_items]
+            bubble_boxes = [bb for _, bb in bubble_items]
+        except Exception:
+            bubble_paths = detect_bubbles(page, output_dir=output_dir, source_lang=source_lang)
+            bubble_boxes = [None] * len(bubble_paths)
 
     # 1. Extraction OCR + déduplication inter-bulles
     raw_texts = [extract_text(b_path, source_lang=source_lang) for b_path in bubble_paths]
@@ -77,7 +84,7 @@ def translate_page(
     # 2. Traduction bulle par bulle (en ignorant le bruit pur / zones vides)
     results: list[dict] = []
     skipped = 0
-    for idx, (b_path, raw_text) in enumerate(zip(bubble_paths, raw_texts), start=1):
+    for idx, (b_path, bbox, raw_text) in enumerate(zip(bubble_paths, bubble_boxes, raw_texts), start=1):
         if not _is_valid_text(raw_text):
             skipped += 1
             print(f"\n--- Bulle {idx:02d} ({b_path.name}) [IGNORÉE - bruit/vide: {raw_text!r}] ---")
@@ -93,6 +100,7 @@ def translate_page(
             "image": str(b_path),
             "ocr": raw_text,
             "translation": translated,
+            "bbox": bbox,
         }
         results.append(entry)
         print(f"\n--- Bulle {idx:02d} ({b_path.name}) ---")
