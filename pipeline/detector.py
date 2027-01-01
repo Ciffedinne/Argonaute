@@ -51,6 +51,11 @@ def _geometry(blk, width: int, height: int):
     return bbox, polygons
 
 
+def min_side(width: int, config: PipelineConfig) -> int:
+    """Petit côté minimal d'un texte, proportionnel aux petites pages (min_region_size = plafond)."""
+    return min(config.min_region_size, max(6, round(width * 0.012)))
+
+
 def _reading_key(bbox, height: int, lang: str, ratio: float):
     band = max(1, int(height * ratio))
     center_x = (bbox[0] + bbox[2]) / 2
@@ -79,7 +84,7 @@ def detect_page(
     found: dict[str, tuple] = {}
     for blk in blk_list:
         bbox, polygons = _geometry(blk, width, height)
-        if min(bbox[2] - bbox[0], bbox[3] - bbox[1]) < config.min_region_size:
+        if min(bbox[2] - bbox[0], bbox[3] - bbox[1]) < min_side(width, config):
             continue
         found[region_id(digest, bbox, polygons)] = (bbox, polygons, blk)
 

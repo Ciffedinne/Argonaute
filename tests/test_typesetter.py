@@ -9,7 +9,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pipeline"))
 
 from config import PipelineConfig
+from detector import min_side
 from layout import fit_area, usable_area
+from mask_utils import leftover_ink
 from schemas import Page, Region, load_page, region_id, sha256_file
 from typesetter import NOT_ERASED, OVERFLOW, find_font, render_page, typeset_page
 
@@ -162,3 +164,19 @@ def test_small_page_is_enlarged_and_boxes_stay_in_page_coordinates():
     result, boxes, refused = render_page(page(r), img, img, erase, PipelineConfig())
     assert not refused and result.shape[:2] == (1500, 1200)
     assert 90 <= boxes[r.id][0] < boxes[r.id][2] <= 310
+
+
+def test_leftover_ink_takes_stray_marks_but_not_the_bubble_outline():
+    img = bubble()
+    img[200:300, 195:205] = 0      # colonne détectée
+    img[305:309, 198:202] = 0      # point de suspension oublié
+    r = region((194, 200, 206, 300))
+    ink = leftover_ink(img, [r], img.shape[:2], 0.15)
+    assert ink[307, 200]
+    assert not ink[250, 90] and not ink[100, 200]
+
+
+def test_small_text_is_kept_on_small_pages():
+    config = PipelineConfig()
+    assert min_side(422, config) <= 8      # « GOSH » mesure 9 px de haut sur 422 px de large
+    assert min_side(1600, config) == config.min_region_size

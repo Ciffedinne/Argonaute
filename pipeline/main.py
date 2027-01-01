@@ -14,7 +14,7 @@ from config import ROOT, PipelineConfig
 from detector import crop_path, detect_page
 from image_io import imread, imwrite
 from inpainter import inpaint_image
-from mask_utils import find_residue, supports_union
+from mask_utils import find_residue, leftover_ink, supports_union
 from ocr import extract_text
 from schemas import (Page, apply_translations, atomic_write_text, load_page,
                      new_run_id, save_page)
@@ -49,6 +49,7 @@ def clean_page(page: Page, image: Path, page_dir: Path, config: PipelineConfig) 
     img = imread(image)
     support = supports_union(regions, img.shape[:2], config.support_dilate_ratio)
     erase = imread(page_dir / "mask.png", cv2.IMREAD_GRAYSCALE) & support
+    erase |= leftover_ink(img, regions, img.shape[:2], config.support_dilate_ratio)
     imwrite(page_dir / "erase_mask.png", erase)
 
     exclude_file = page_dir / "exclude_mask.png"

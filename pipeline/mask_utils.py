@@ -146,3 +146,37 @@ def duplicate_ids(regions: list[Region], shape_hw: tuple[int, int]) -> set[str]:
         if any(b != a and b not in dropped and area[a] < area[b] and covered(a, b) >= 0.8 for b in ids):
             dropped.add(a)
     return dropped
+
+
+def leftover_ink(img: np.ndarray, regions: list[Region], shape_hw: tuple[int, int], ratio: float) -> np.ndarray:
+    """Encre oubliée par le détecteur (points, tirets, furigana) autour d'un texte sur fond clair ou sombre.
+
+    Seules les petites taches entièrement contenues près du texte sont prises : un contour de
+    bulle ou un trait du dessin traverse la fenêtre ou dépasse la taille d'un caractère.
+    """
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.int16)
+    found = np.zeros(shape_hw, np.uint8)
+    for region in regions:
+        x1, y1, x2, y2 = region.text_bbox
+        polygons = region.line_polygons or [[(x1, y1), (x2, y1), (x2, y2), (x1, y2)]]
+        glyph = float(np.median([min(cv2.minAreaRect(np.array(p, np.int32))[1]) for p in polygons]))
+        glyph = max(6.0, min(glyph, shape_hw[1] * 0.035))  # un gros titre n’élargit pas la recherche
+        pad = round(glyph * 0.9)
+        wx1, wy1 = max(0, x1 - pad), max(0, y1 - pad)
+        wx2, wy2 = min(shape_hw[1], x2 + pad), min(shape_hw[0], y2 + pad)
+        window = gray[wy1:wy2, wx1:wx2]
+        background = float(np.median(window))
+        # Fond uni clair ou sombre uniquement : sur une trame ou un dessin, on ne touche à rien.
+        if 80 < background < 175 or (np.abs(window - background) <= 30).mean() < 0.55:
+            continue
+        ink = (np.abs(window - background) > 40).astype(np.uint8)
+        near = region_support(region, shape_hw, ratio)[wy1:wy2, wx1:wx2]
+        near = cv2.dilate(near, _ellipse(max(1, pad // 2)))
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+        height, width = window.shape
+        for i in range(1, count):
+            x, y, w, h = stats[i, :4]
+            inside = x > 0 and y > 0 and x + w < width and y + h < height
+            if inside and max(w, h) <= 1.8 * glyph and np.any(near[labels == i]):
+                found[wy1:wy2, wx1:wx2][labels == i] = 255
+    return cv2.dilate(found, _ellipse(1))
