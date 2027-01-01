@@ -11,10 +11,11 @@ from PIL import Image, ImageDraw, ImageFont
 from config import ROOT, PipelineConfig
 from image_io import imread, imwrite
 from layout import Layout, fit_area, footprint_area, usable_area
-from mask_utils import region_support
+from mask_utils import duplicate_ids, region_support
 from schemas import IntegrityError, Page, Region, load_page, save_page
 
 OVERFLOW = "debordement"
+DUPLICATE = "doublon"
 NOT_ERASED = "non_efface"
 NBSP = "\u00a0"
 FONT_CANDIDATES = [
@@ -66,32 +67,46 @@ def render_page(
             raise IntegrityError(f"{name} : taille {img.shape[:2]} au lieu de {shape}")
 
     font_path = find_font(getattr(config, "font_path", "") or getattr(config, "font", ""))
-    max_size = max(12, round(page.size[0] * getattr(config, "max_font_ratio", 0.06)))
-    min_size = max(10, round(page.size[0] * getattr(config, "min_font_ratio", 0.025)))
+    # Les petites pages sont composées agrandies : le texte reste net et se règle plus finement.
+    scale = max(1, -(-config.output_min_width // page.size[0]))
+    height, width = shape[0] * scale, shape[1] * scale
 
-    wanted: list[Region] = [r for r in page.ordered() if r.status == "ok" and r.fr.strip()]
-    supports = {r.id: region_support(r, shape, config.support_dilate_ratio) > 0 for r in page.regions}
+    def enlarge(img, method=cv2.INTER_LANCZOS4):
+        return img if scale == 1 else cv2.resize(img, (width, height), interpolation=method)
+
+    source, cleaned = enlarge(source), enlarge(cleaned)
+    erase_mask = enlarge(erase_mask, cv2.INTER_NEAREST)
+    zones = [tuple(v * scale for v in zone) for zone in page.review_zones]
+    max_size = max(12, round(width * 0.06))
+    min_size = max(10, round(width * 0.025))
+    floor_size = max(8, round(width * 0.012))  # en dessous, illisible
+
+    duplicates = duplicate_ids(page.regions, shape)
+    unique = [r for r in page.ordered() if r.id not in duplicates]
+    wanted: list[Region] = [r for r in unique if r.status == "ok" and r.fr.strip()]
+    supports = {r.id: enlarge(region_support(r, shape, config.support_dilate_ratio),
+                              cv2.INTER_NEAREST) > 0 for r in unique}
     base = cleaned.copy()
     layouts: dict[str, tuple] = {}
-    refused: dict[str, str] = {}
+    refused: dict[str, str] = {rid: DUPLICATE for rid in duplicates}
     for region in wanted:
         support = supports[region.id]
         if not np.any(erase_mask[support]):
             refused[region.id] = NOT_ERASED
             continue
-        others = np.zeros(shape, bool)
+        others = np.zeros((height, width), bool)
         for rid, other in supports.items():
             if rid != region.id:
                 others |= other
-        area = usable_area(cleaned, support, others, page.review_zones)
+        area = usable_area(cleaned, support, others, zones)
         background = np.median(cleaned[support], axis=0)
         flat = area.any() and (np.abs(cleaned[area] - background).max(axis=1) <= 20).mean() >= 0.94
         layout = fit_area(french_spaces(region.fr), area, font_path, min_size, max_size,
-                          0.0 if flat else 0.1)
+                          0.0 if flat else 0.1, floor=floor_size)
         if layout is None:  # texte hors bulle : réécrire à la place de l'original
-            area = footprint_area(cleaned, support, others, page.review_zones)
+            area = footprint_area(cleaned, support, others, zones)
             layout = fit_area(french_spaces(region.fr), area, font_path, min_size, max_size,
-                              0.12, halo=True)
+                              0.12, halo=True, floor=floor_size)
         if layout is None:
             refused[region.id] = OVERFLOW
             restore = support & (erase_mask > 0)
@@ -103,7 +118,7 @@ def render_page(
     for layout, background in layouts.values():
         _draw(canvas, layout, background)
     result = cv2.cvtColor(np.asarray(canvas), cv2.COLOR_RGB2BGR)
-    return result, {rid: item[0].box for rid, item in layouts.items()}, refused
+    return result, {rid: tuple(v // scale for v in item[0].box) for rid, item in layouts.items()}, refused
 
 
 def typeset_page(
@@ -126,7 +141,7 @@ def typeset_page(
     output = page_dir / "final.png"
     imwrite(output, result)
     for region in page.regions:
-        flags = [f for f in region.review if f not in (OVERFLOW, NOT_ERASED)]
+        flags = [f for f in region.review if f not in (OVERFLOW, NOT_ERASED, DUPLICATE)]
         region.review = flags + ([refused[region.id]] if region.id in refused else [])
     save_page(page, page_dir / "page.json")
     return output, refused

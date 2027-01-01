@@ -35,6 +35,9 @@ class PipelineConfig(BaseModel):
     flat_tolerance: int = Field(12, ge=0, le=255)
     flat_ratio: float = Field(0.97, gt=0, le=1)
 
+    # Composition
+    output_min_width: int = Field(1200, ge=0)  # agrandit les petites pages ; 0 = jamais
+
     # Traduction
     llm_model: str = "qwen2.5:14b"
     llm_temperature: float = Field(0.1, ge=0, le=2)

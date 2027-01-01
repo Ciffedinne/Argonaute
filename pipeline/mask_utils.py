@@ -110,3 +110,39 @@ def find_residue(
         if np.any(stats[1:, cv2.CC_STAT_AREA] >= config.review_min_area):
             found.add(region.id)
     return found
+
+
+def duplicate_ids(regions: list[Region], shape_hw: tuple[int, int]) -> set[str]:
+    """Régions redondantes : copies, blocs recouvrant plusieurs bulles, fragments inclus."""
+    def box(r):
+        layer = np.zeros(shape_hw, bool)
+        x1, y1, x2, y2 = r.text_bbox
+        layer[y1:y2, x1:x2] = True
+        return layer
+
+    boxes = {r.id: box(r) for r in sorted(regions, key=lambda r: r.order)}
+    area = {rid: max(1, int(b.sum())) for rid, b in boxes.items()}
+
+    def covered(a, b):  # part de a située dans b
+        return np.count_nonzero(boxes[a] & boxes[b]) / area[a]
+
+    dropped: set[str] = set()
+    ids = list(boxes)
+    for i, a in enumerate(ids):  # copies quasi identiques
+        for b in ids[i + 1:]:
+            if a not in dropped and covered(a, b) >= 0.8 and covered(b, a) >= 0.8:
+                dropped.add(b)
+    for a in sorted(ids, key=area.get, reverse=True):  # bloc qui fusionne plusieurs textes
+        parts: list[str] = []
+        for b in ids:
+            if (b != a and b not in dropped and area[b] < area[a] and covered(b, a) >= 0.8
+                    and all(covered(b, p) < 0.2 for p in parts)):
+                parts.append(b)
+        if a not in dropped and len(parts) >= 2:
+            union = np.any([boxes[p] for p in parts], axis=0)
+            if np.count_nonzero(union & boxes[a]) >= 0.4 * area[a]:
+                dropped.add(a)
+    for a in ids:  # fragment d'un texte plus grand
+        if any(b != a and b not in dropped and area[a] < area[b] and covered(a, b) >= 0.8 for b in ids):
+            dropped.add(a)
+    return dropped

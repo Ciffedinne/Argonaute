@@ -159,13 +159,14 @@ def _compose(words, font, area, cx, top, count, line_height, stroke, hyphenate):
 
 
 def fit_area(text: str, area: np.ndarray, font_path, min_size: int, max_size: int,
-             stroke_ratio: float, halo: bool = False) -> Layout | None:
+             stroke_ratio: float, halo: bool = False,
+             floor: int = 8) -> Layout | None:
     ys, xs = np.nonzero(area)
     words = [w for w in text.split(" ") if w]  # conserve les espaces insécables
     if not xs.size or not words:
         return None
     cx, cy = int(xs.mean()), int(ys.mean())
-    floor = min(8, min_size)
+    floor = min(floor, min_size)
     def largest(high: int, low: int, hyphenate: bool) -> Layout | None:
         for size in range(high, low - 1, -1):
             font = ImageFont.truetype(str(font_path), size)

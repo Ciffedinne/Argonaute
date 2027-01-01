@@ -42,7 +42,7 @@ def render(p, img, erase=None):
         for r in p.regions:
             x1, y1, x2, y2 = r.text_bbox
             erase[y1:y2, x1:x2] = 255
-    return render_page(p, img, img, erase, PipelineConfig())
+    return render_page(p, img, img, erase, PipelineConfig(output_min_width=0))
 
 
 def test_narrow_column_uses_bubble_width_and_stays_inside():
@@ -97,7 +97,7 @@ def test_overflow_restores_source():
     source[245:255, 195:205] = 0
     erase = np.zeros(img.shape[:2], np.uint8)
     erase[245:255, 195:205] = 255
-    result, _, refused = render_page(page(r), source, img, erase, PipelineConfig())
+    result, _, refused = render_page(page(r), source, img, erase, PipelineConfig(output_min_width=0))
     assert refused == {r.id: OVERFLOW}
     assert np.array_equal(result, source)
 
@@ -143,3 +143,22 @@ def test_free_text_over_art_falls_back_to_original_footprint():
     assert not refused
     x1, y1, x2, y2 = boxes[r.id]
     assert x1 >= 140 and x2 <= 260 and y1 >= 170 and y2 <= 310
+
+
+def test_duplicate_and_merged_regions_are_dropped():
+    top = region((170, 190, 230, 230), 0)
+    bottom = region((170, 270, 230, 310), 1)
+    merged = region((170, 190, 230, 310), 2)
+    copy = region((170, 191, 230, 230), 3)
+    _, boxes, refused = render(page(top, bottom, merged, copy), bubble())
+    assert set(boxes) == {top.id, bottom.id}
+    assert refused == {merged.id: "doublon", copy.id: "doublon"}
+
+
+def test_small_page_is_enlarged_and_boxes_stay_in_page_coordinates():
+    img = bubble()
+    r = region((180, 200, 220, 300))
+    erase = np.full(img.shape[:2], 255, np.uint8)
+    result, boxes, refused = render_page(page(r), img, img, erase, PipelineConfig())
+    assert not refused and result.shape[:2] == (1500, 1200)
+    assert 90 <= boxes[r.id][0] < boxes[r.id][2] <= 310

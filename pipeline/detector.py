@@ -9,7 +9,7 @@ import numpy as np
 
 from config import ROOT, PipelineConfig
 from image_io import imread, imwrite
-from mask_utils import build_mask
+from mask_utils import build_mask, duplicate_ids
 from schemas import Page, Region, region_id, save_page, sha256_file
 
 CTD_DIR = ROOT / "vendor" / "comic-text-detector"
@@ -116,6 +116,11 @@ def detect_page(
             region.review = [*region.review, "masque_vide"]
         if region.id in result.cut_ids:
             region.review = [*region.review, "texte_hors_support"]
+    duplicates = duplicate_ids(regions, (height, width))
+    for region in regions:
+        if region.id in duplicates:  # ni traduite ni effacée : sa jumelle s'en charge
+            region.status = "skipped"
+            region.review = [*region.review, "doublon"]
     page.review_zones = result.review_zones
     imwrite(page_dir / "mask.png", result.mask)
     if exclude is not None:
