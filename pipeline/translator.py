@@ -75,9 +75,9 @@ def _clean_response(text: str) -> str:
     return result
 
 
-def _call_ollama(prompt: str, temperature: float = 0.1) -> str:
+def _call_ollama(prompt: str, temperature: float = 0.1, model: str | None = None) -> str:
     payload = {
-        "model": MODEL_NAME,
+        "model": model or MODEL_NAME,
         "system": SYSTEM_PROMPT,
         "prompt": prompt,
         "stream": False,
@@ -119,7 +119,7 @@ def _build_prompt(
         )
 
     few_shot = FEW_SHOT_EXAMPLES.get(source_lang, "")
-    glossary = _load_glossary(source_lang)
+    glossary = _load_glossary(source_lang, text)
 
     return (
         f"Traduis cette réplique de manga/manhua du {lang_label} vers le français.\n"
@@ -141,6 +141,8 @@ def translate_single(
     source_lang: str = "ja",
     context: list[str] | None = None,
     max_retries: int = 3,
+    model: str | None = None,
+    temperature: float = 0.1,
 ) -> str:
     clean_text = text.strip()
     if not clean_text:
@@ -157,8 +159,8 @@ def translate_single(
             source_lang=source_lang,
             strict_retry=strict_retry,
         )
-        temp = 0.1 if attempt == 0 else 0.4
-        raw = _call_ollama(prompt, temperature=temp)
+        temp = temperature if attempt == 0 else 0.4
+        raw = _call_ollama(prompt, temperature=temp, model=model)
         result = _clean_response(raw)
 
         if result and not CJK_PATTERN.search(result):

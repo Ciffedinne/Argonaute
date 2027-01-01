@@ -1,211 +1,155 @@
-﻿from __future__ import annotations
+"""Effacement : remplissage uni si le fond l'est, sinon LaMa ONNX à résolution native."""
+from __future__ import annotations
 
 import argparse
-import os
 from pathlib import Path
+
 import cv2
 import numpy as np
-import onnxruntime as ort
 
-DEFAULT_MODEL_PATH = Path("models/lama_fp32.onnx")
-DEFAULT_THRESHOLD = 35
-DEFAULT_DILATE_PX = 3
-DEFAULT_PAD = 96
-DEFAULT_ALPHA_BLUR = 5
+from config import PipelineConfig
+from image_io import imread, imwrite
 
-_SESSION: ort.InferenceSession | None = None
-_SESSION_PATH: Path | None = None
+TILE = 512  # entrée fixe de lama_fp32.onnx
+RING_PX = 4
+_sessions: dict = {}
 
 
-def resolve_model_path(model_path: str | Path | None = None) -> Path:
-    path = Path(model_path) if model_path else Path(os.environ.get("LAMA_ONNX_PATH", DEFAULT_MODEL_PATH))
-    if not path.exists():
-        raise FileNotFoundError(f"Modèle ONNX introuvable : {path}")
-    return path
+def get_session(model_path: str | Path):
+    key = str(model_path)
+    if key not in _sessions:
+        if not Path(key).exists():
+            raise FileNotFoundError(f"Modèle ONNX introuvable : {key}")
+        import onnxruntime as ort
+
+        available = ort.get_available_providers()
+        providers = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider") if p in available]
+        _sessions[key] = ort.InferenceSession(key, providers=providers)
+    return _sessions[key]
 
 
-def get_session(model_path: str | Path | None = None) -> ort.InferenceSession:
-    global _SESSION, _SESSION_PATH
-    resolved = resolve_model_path(model_path)
-    if _SESSION is None or _SESSION_PATH != resolved:
-        providers = ["CPUExecutionProvider"]
-        if "CUDAExecutionProvider" in ort.get_available_providers():
-            providers.insert(0, "CUDAExecutionProvider")
-        _SESSION = ort.InferenceSession(str(resolved), providers=providers)
-        _SESSION_PATH = resolved
-    return _SESSION
+def _ellipse(size: int) -> np.ndarray:
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
 
 
-def prepare_mask(
-    mask_gray: np.ndarray,
-    target_hw: tuple[int, int],
-    threshold: int = DEFAULT_THRESHOLD,
-    dilate_px: int = DEFAULT_DILATE_PX,
-) -> np.ndarray:
-    h, w = target_hw
-    if mask_gray.shape[:2] != (h, w):
-        mask_gray = cv2.resize(mask_gray, (w, h), interpolation=cv2.INTER_NEAREST)
-
-    binary = (mask_gray >= threshold).astype(np.uint8) * 255
-    if dilate_px > 0:
-        ksize = dilate_px * 2 + 1
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
-        binary = cv2.dilate(binary, kernel, iterations=1)
-    return binary
+def _run_lama(session, tile_bgr: np.ndarray, tile_mask: np.ndarray) -> np.ndarray:
+    """Entrée RGB 0..1 et masque 0/1 ; sortie RGB 0..255. Aucun redimensionnement."""
+    rgb = tile_bgr[..., ::-1].astype(np.float32) / 255.0
+    feed = {
+        "image": np.ascontiguousarray(rgb.transpose(2, 0, 1))[None],
+        "mask": (tile_mask > 0).astype(np.float32)[None, None],
+    }
+    out = session.run(None, feed)[0][0].transpose(1, 2, 0)
+    return np.clip(out[..., ::-1], 0, 255).astype(np.float32)
 
 
-def _run_lama_crop(
-    session: ort.InferenceSession,
-    crop_bgr: np.ndarray,
-    crop_mask: np.ndarray,
-) -> np.ndarray:
-    ch, cw = crop_bgr.shape[:2]
-    inputs_meta = session.get_inputs()
-    in_h = inputs_meta[0].shape[2] if len(inputs_meta[0].shape) == 4 and isinstance(inputs_meta[0].shape[2], int) else 512
-    in_w = inputs_meta[0].shape[3] if len(inputs_meta[0].shape) == 4 and isinstance(inputs_meta[0].shape[3], int) else 512
-
-    # Padding miroir carré pour conserver les proportions et éviter les bords noirs
-    side = max(ch, cw)
-    pad_b = side - ch
-    pad_r = side - cw
-    sq_bgr = cv2.copyMakeBorder(crop_bgr, 0, pad_b, 0, pad_r, borderType=cv2.BORDER_REFLECT_101)
-    sq_mask = cv2.copyMakeBorder(crop_mask, 0, pad_b, 0, pad_r, borderType=cv2.BORDER_CONSTANT, value=0)
-
-    rgb = cv2.cvtColor(sq_bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-    mask_bin = (sq_mask > 0).astype(np.float32)
-
-    rgb_r = cv2.resize(rgb, (in_w, in_h), interpolation=cv2.INTER_LINEAR)
-    mask_r = cv2.resize(mask_bin, (in_w, in_h), interpolation=cv2.INTER_NEAREST)
-    mask_r = (mask_r >= 0.5).astype(np.float32)
-
-    img_t = np.transpose(rgb_r, (2, 0, 1))[None, ...].astype(np.float32)
-    mask_t = mask_r[None, None, ...].astype(np.float32)
-
-    feed = {}
-    for meta in inputs_meta:
-        if "mask" in meta.name.lower():
-            feed[meta.name] = mask_t
-        else:
-            feed[meta.name] = img_t
-
-    pred = session.run(None, feed)[0][0]
-    if pred.ndim == 3 and pred.shape[0] == 3:
-        pred_rgb = np.transpose(pred, (1, 2, 0))
-    else:
-        pred_rgb = pred
-
-    if float(np.max(pred_rgb)) <= 1.5:
-        pred_rgb = pred_rgb * 255.0
-
-    pred_bgr = cv2.cvtColor(np.clip(pred_rgb, 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
-    pred_sq = cv2.resize(pred_bgr, (side, side), interpolation=cv2.INTER_LANCZOS4)
-    return pred_sq[:ch, :cw]
+def _flat_color(image, group, mask, tolerance: int, ratio: float):
+    """Couleur médiane si l'anneau autour du groupe est uni, sinon None."""
+    ring = (cv2.dilate(group, _ellipse(2 * RING_PX + 1)) > 0) & (mask == 0)
+    values = image[ring].astype(np.int16)
+    if len(values) < 20:
+        return None
+    median = np.median(values, axis=0)
+    close = np.abs(values - median).max(axis=1) <= tolerance
+    return median.astype(np.uint8) if close.mean() >= ratio else None
 
 
-def inpaint_page(
-    page_path: str | Path,
-    mask_path: str | Path,
-    output_path: str | Path,
-    *,
-    model_path: str | Path | None = None,
-    threshold: int = DEFAULT_THRESHOLD,
-    dilate_px: int = DEFAULT_DILATE_PX,
-    pad: int = DEFAULT_PAD,
-    alpha_blur: int = DEFAULT_ALPHA_BLUR,
-    merge_dist_px: int = 24,
-) -> Path:
-    """Inpainting ONNX unique par crops locaux paddés autour des composantes du masque."""
-    image = cv2.imread(str(page_path), cv2.IMREAD_COLOR)
-    if image is None:
-        raise FileNotFoundError(f"Image introuvable : {page_path}")
+def _window(center: int, length: int) -> int:
+    return max(0, min(center - TILE // 2, length - TILE))
 
-    mask_raw = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
-    if mask_raw is None:
-        raise FileNotFoundError(f"Masque introuvable : {mask_path}")
 
-    h, w = image.shape[:2]
-    mask = prepare_mask(mask_raw, (h, w), threshold=threshold, dilate_px=dilate_px)
-    if not np.any(mask > 0):
-        out = Path(output_path)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(str(out), image)
-        return out
+def _inpaint_group(result, remaining, group, session, context: int, feather: int) -> None:
+    """Traite un groupe par cœurs successifs ; modifie result et remaining en place."""
+    height, width = group.shape
+    gx, gy, gw, gh = cv2.boundingRect(group)
+    core = TILE - 2 * context
+    for cy in range(gy, gy + gh, core):
+        for cx in range(gx, gx + gw, core):
+            x2, y2 = min(cx + core, gx + gw), min(cy + core, gy + gh)
+            if not np.any(group[cy:y2, cx:x2] & remaining[cy:y2, cx:x2]):
+                continue
+            left, top = _window((cx + x2) // 2, width), _window((cy + y2) // 2, height)
+            view = (slice(top, min(top + TILE, height)), slice(left, min(left + TILE, width)))
+            img, msk = result[view], remaining[view]
+            h, w = msk.shape
+            pad = (0, TILE - h, 0, TILE - w)
+            # Le masque est réfléchi comme l'image : aucun texte ne réapparaît dans la marge.
+            pred = _run_lama(
+                session,
+                cv2.copyMakeBorder(img, *pad, cv2.BORDER_REFLECT),
+                cv2.copyMakeBorder(msk, *pad, cv2.BORDER_REFLECT),
+            )[:h, :w]
 
-    session = get_session(model_path)
+            piece = np.zeros((h, w), np.uint8)
+            local = (slice(cy - top, y2 - top), slice(cx - left, x2 - left))
+            piece[local] = group[view][local] & msk[local]
+            # alpha = 1 sur le texte, fondu uniquement vers l'extérieur
+            distance = cv2.distanceTransform(255 - piece, cv2.DIST_L2, 3)
+            alpha = np.clip(1 - distance / (feather + 1), 0, 1)[..., None]
+            blended = img * (1 - alpha) + pred * alpha
+            img[:] = np.rint(blended).astype(np.uint8)
+            msk[piece > 0] = 0
 
-    # Regroupe les composantes proches pour éviter les coutures multiples sur une même bulle
-    merge_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (merge_dist_px, merge_dist_px))
-    merged = cv2.dilate(mask, merge_k, iterations=1)
-    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(merged, connectivity=8)
 
-    accum_rgb = np.zeros((h, w, 3), dtype=np.float32)
-    accum_w = np.zeros((h, w, 1), dtype=np.float32)
+def inpaint_image(
+    image: np.ndarray,
+    mask: np.ndarray,
+    config: PipelineConfig,
+    session=None,
+    protect: np.ndarray | None = None,
+) -> tuple[np.ndarray, dict[str, int]]:
+    mask = np.where(mask > 127, 255, 0).astype(np.uint8)
+    if mask.shape != image.shape[:2]:
+        raise ValueError("le masque et l'image n'ont pas la même taille")
+    if protect is not None:
+        mask[protect > 127] = 0
 
-    blur_k = alpha_blur if alpha_blur % 2 == 1 else alpha_blur + 1
-
-    for label_id in range(1, num_labels):
-        bx, by, bw, bh, area = stats[label_id]
-        if area < 4:
+    result, remaining = image.copy(), mask.copy()
+    stats = {"flat": 0, "lama": 0}
+    count, labels = cv2.connectedComponents(cv2.dilate(mask, _ellipse(config.group_px)))
+    textured = []
+    for label in range(1, count):
+        group = np.where((labels == label) & (mask > 0), 255, 0).astype(np.uint8)
+        color = _flat_color(image, group, mask, config.flat_tolerance, config.flat_ratio)
+        if color is None:
+            textured.append(group)
             continue
+        result[group > 0] = color  # tout le groupe, rien autour
+        remaining[group > 0] = 0
+        stats["flat"] += 1
 
-        local_pad = max(pad, int(max(bw, bh) * 0.5))
-        x1 = max(0, bx - local_pad)
-        y1 = max(0, by - local_pad)
-        x2 = min(w, bx + bw + local_pad)
-        y2 = min(h, by + bh + local_pad)
+    if textured:
+        session = session or get_session(config.resolve(config.lama_model))
+    for group in textured:
+        _inpaint_group(result, remaining, group, session, config.inpaint_context, config.inpaint_feather)
+        stats["lama"] += 1
 
-        crop_mask = mask[y1:y2, x1:x2]
-        if not np.any(crop_mask > 0):
-            continue
+    if protect is not None:
+        result[protect > 127] = image[protect > 127]
+    return result, stats
 
-        crop_bgr = image[y1:y2, x1:x2]
-        pred_bgr = _run_lama_crop(session, crop_bgr, crop_mask).astype(np.float32)
 
-        alpha = (crop_mask > 0).astype(np.float32)
-        if blur_k >= 3:
-            alpha = cv2.GaussianBlur(alpha, (blur_k, blur_k), sigmaX=0.9)
-        alpha = np.clip(alpha, 0.0, 1.0)[..., None]
-
-        accum_rgb[y1:y2, x1:x2] += pred_bgr * alpha
-        accum_w[y1:y2, x1:x2] += alpha
-
-    result = image.astype(np.float32)
-    active = accum_w[..., 0] > 1e-4
-    if np.any(active):
-        blended = accum_rgb[active] / np.maximum(accum_w[active], 1e-4)
-        orig = result[active]
-        a = np.clip(accum_w[active], 0.0, 1.0)
-        result[active] = orig * (1.0 - a) + blended * a
-
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(out), np.clip(result, 0, 255).astype(np.uint8))
-    return out
+def inpaint_page(page_path, mask_path, output_path, *, config=None, session=None, protect_path=None):
+    config = config or PipelineConfig()
+    protect = imread(protect_path, cv2.IMREAD_GRAYSCALE) if protect_path else None
+    result, stats = inpaint_image(
+        imread(page_path), imread(mask_path, cv2.IMREAD_GRAYSCALE), config, session, protect
+    )
+    imwrite(output_path, result)
+    return stats
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Inpainting manga via models/lama_fp32.onnx (crops locaux).")
+    parser = argparse.ArgumentParser(description="Nettoie une planche à partir d'un masque.")
     parser.add_argument("page")
     parser.add_argument("mask")
     parser.add_argument("output")
-    parser.add_argument("--model", default=str(DEFAULT_MODEL_PATH))
-    parser.add_argument("--threshold", type=int, default=DEFAULT_THRESHOLD)
-    parser.add_argument("--dilate", type=int, default=DEFAULT_DILATE_PX)
-    parser.add_argument("--pad", type=int, default=DEFAULT_PAD)
-    parser.add_argument("--alpha-blur", type=int, default=DEFAULT_ALPHA_BLUR)
+    parser.add_argument("--exclude", help="PNG de la taille de la page, blanc = protéger")
+    parser.add_argument("--config", help="config.json d'un run")
     args = parser.parse_args()
-
-    out = inpaint_page(
-        args.page,
-        args.mask,
-        args.output,
-        model_path=args.model,
-        threshold=args.threshold,
-        dilate_px=args.dilate,
-        pad=args.pad,
-        alpha_blur=args.alpha_blur,
-    )
-    print(f"OK -> {out}")
+    config = PipelineConfig.load(args.config) if args.config else None
+    stats = inpaint_page(args.page, args.mask, args.output, config=config, protect_path=args.exclude)
+    print(f"OK -> {args.output} ({stats['flat']} groupe(s) unis, {stats['lama']} via LaMa)")
 
 
 if __name__ == "__main__":

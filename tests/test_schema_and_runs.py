@@ -27,14 +27,14 @@ def make_page(source: Path) -> s.Page:
 
 @pytest.fixture
 def source(tmp_path):
-    path = tmp_path / "planche_test.png"
+    path = tmp_path / "planche é.png"
     path.write_bytes(cv2.imencode(".png", np.full((100, 200, 3), 255, np.uint8))[1].tobytes())
     return path
 
 
 def test_roundtrip_utf8_without_bom(tmp_path, source):
     page, target = make_page(source), tmp_path / "page.json"
-    page.regions[0].fr = "?a alors !"
+    page.regions[0].fr = "Ça alors !"
     s.save_page(page, target)
     assert not target.read_bytes().startswith(b"\xef\xbb\xbf")
     assert s.load_page(target, run_id=RUN, source_path=source) == page
@@ -99,29 +99,36 @@ class Blk:
 
     def __init__(self, x):
         self.xyxy = np.array([x, 10, x + 40, 40], np.int32)
-        self.lines = [np.array([[x, 10], [x + 40, 10], [x + 40, 40], [x, 40]], np.int32)]
+        self.lines = [np.array([[x, 10], [x + 40, 10], [x + 40, 40], [x, 40]], np.int32)]  # comme en amont
 
 
 def fake_detector(img, **_):
-    mask = np.zeros(img.shape[:2], np.uint8)
+    # Comme un vrai détecteur : le masque suit l'encre présente dans l'image
+    mask = np.where(img[..., 0] < 128, 255, 0).astype(np.uint8)
     return mask, mask, [Blk(20), Blk(120)]
 
 
 def test_run_keeps_ids_from_detection_to_export(tmp_path, source, monkeypatch):
     import json
     import detector
-    pytest.importorskip("ocr")
+    ocr = pytest.importorskip("ocr")
     import main
 
     monkeypatch.setattr(detector, "_get_detector", lambda config: fake_detector)
     monkeypatch.setattr(main, "extract_text", lambda path, source_lang: Path(path).stem)
     monkeypatch.setattr(main, "translate_single", lambda text, **_: f"FR {text}")
 
+    page_img = np.full((100, 200, 3), 255, np.uint8)
+    page_img[20:30, 30:50] = page_img[20:30, 130:150] = 0
+    source.write_bytes(cv2.imencode(".png", page_img)[1].tobytes())
+
     run_dir = main.run([source], "ja", PipelineConfig(), runs_root=tmp_path / "runs")
     page_dir = run_dir / source.stem
     page = s.load_page(page_dir / "page.json", run_id=run_dir.name, source_path=source)
-    assert [r.text_bbox[0] for r in page.ordered()] == [120, 20]
+    assert [r.text_bbox[0] for r in page.ordered()] == [120, 20]  # droite -> gauche
     assert all(r.ocr == r.id and r.fr == f"FR {r.id}" for r in page.regions)
     exported = json.loads((page_dir / "translations.json").read_text(encoding="utf-8"))
     assert [e["id"] for e in exported] == [r.id for r in page.ordered()]
     assert (run_dir / "config.json").exists()
+    assert (cv2.imdecode(np.fromfile(page_dir / "cleaned.png", np.uint8), 1) == 255).all()
+    assert all(r.review == [] for r in page.regions)

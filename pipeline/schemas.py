@@ -1,4 +1,4 @@
-"""Mod?le de donn?es Page / Region, provenance et ?criture atomique."""
+"""Modèle de données Page / Region, provenance et écriture atomique."""
 from __future__ import annotations
 
 import hashlib
@@ -22,7 +22,7 @@ Lang = Literal["ja", "ko", "en", "zh"]
 
 
 class IntegrityError(ValueError):
-    """Provenance ou identifiants incoh?rents : le run doit s'arr?ter."""
+    """Provenance ou identifiants incohérents : le run doit s'arrêter."""
 
 
 class StrictModel(BaseModel):
@@ -32,7 +32,7 @@ class StrictModel(BaseModel):
 
 
 def region_id(source_sha256: str, bbox: Box, polygons: list[list[Point]]) -> str:
-    """Identifiant d?riv? de l'image source et de la g?om?trie d?tect?e."""
+    """Identifiant dérivé de l'image source et de la géométrie détectée."""
     payload = json.dumps([source_sha256, bbox, polygons], separators=(",", ":"))
     return "r" + hashlib.sha256(payload.encode("ascii")).hexdigest()[:12]
 
@@ -50,6 +50,7 @@ class Region(StrictModel):
     ocr_score: float | None = Field(default=None, ge=0, le=1)
     fr: str = ""
     status: Literal["ok", "skipped", "needs_review"] = "ok"
+    review: list[str] = Field(default_factory=list)  # alertes, ex. "texte_hors_support"
 
 
 class Page(StrictModel):
@@ -60,6 +61,7 @@ class Page(StrictModel):
     lang: Lang
     size: tuple[int, int]  # (largeur, hauteur)
     regions: list[Region]
+    review_zones: list[Box] = Field(default_factory=list)  # détecté hors de tout support
 
     @model_validator(mode="after")
     def _check_regions(self) -> "Page":
@@ -68,7 +70,7 @@ class Page(StrictModel):
             raise ValueError("taille de page invalide")
         ids = [r.id for r in self.regions]
         if len(ids) != len(set(ids)):
-            raise ValueError("identifiants de r?gion en double")
+            raise ValueError("identifiants de région en double")
         if sorted(r.order for r in self.regions) != list(range(len(ids))):
             raise ValueError("order doit couvrir 0..n-1 sans trou ni doublon")
         for r in self.regions:
@@ -79,7 +81,7 @@ class Page(StrictModel):
                 if len(poly) < 3 or any(not (0 <= x <= width and 0 <= y <= height) for x, y in poly):
                     raise ValueError(f"{r.id} : polygone invalide")
             if r.id != region_id(self.source_sha256, r.text_bbox, r.line_polygons):
-                raise ValueError(f"{r.id} : r?gion ?trang?re ? cette image ou g?om?trie modifi?e")
+                raise ValueError(f"{r.id} : région étrangère à cette image ou géométrie modifiée")
         return self
 
     def ordered(self) -> list[Region]:
@@ -146,7 +148,7 @@ def atomic_write_text(path: str | Path, text: str) -> None:
 
 def save_page(page: Page, path: str | Path) -> None:
     text = page.model_dump_json(indent=2) + "\n"
-    Page.model_validate_json(text)  # revalide les modifications faites sur les r?gions
+    Page.model_validate_json(text)  # revalide les modifications faites sur les régions
     atomic_write_text(path, text)
 
 
@@ -155,5 +157,5 @@ def load_page(path: str | Path, *, run_id: str, source_path: str | Path) -> Page
     if page.run_id != run_id:
         raise IntegrityError(f"run_id inattendu : {page.run_id} au lieu de {run_id}")
     if page.source_sha256 != sha256_file(source_path):
-        raise IntegrityError(f"l'image source ne correspond pas ? {path}")
+        raise IntegrityError(f"l'image source ne correspond pas à {path}")
     return page

@@ -38,7 +38,7 @@ def _get_paddle_ocr(lang: str):
 
 
 def _preprocess_for_paddle(path: Path, source_lang: str = "zh") -> str:
-    """Agrandit (x3 en EN pour mieux s?parer les mots, x2 sinon), adoucit le contraste et ajoute une marge blanche."""
+    """Agrandit (x3 en EN pour mieux séparer les mots, x2 sinon), adoucit le contraste et ajoute une marge blanche."""
     img = Image.open(path).convert("RGB")
     w, h = img.size
     scale = 3 if source_lang == "en" else 2

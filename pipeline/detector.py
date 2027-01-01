@@ -1,4 +1,4 @@
-"""D?tection : ?crit page.json, mask.png et un crop par r?gion."""
+"""Détection : écrit page.json, mask.png et un crop par région."""
 from __future__ import annotations
 
 import sys
@@ -8,8 +8,9 @@ import cv2
 import numpy as np
 
 from config import ROOT, PipelineConfig
-from mask_utils import harden_mask
-from schemas import Page, Region, atomic_write_bytes, region_id, save_page, sha256_file
+from image_io import imread, imwrite
+from mask_utils import build_mask
+from schemas import Page, Region, region_id, save_page, sha256_file
 
 CTD_DIR = ROOT / "vendor" / "comic-text-detector"
 _detectors: dict = {}
@@ -20,7 +21,7 @@ def _get_detector(config: PipelineConfig):
     if key not in _detectors:
         model = config.resolve(config.detector_model)
         if not model.exists():
-            raise FileNotFoundError(f"Mod?le introuvable : {model}")
+            raise FileNotFoundError(f"Modèle introuvable : {model}")
         if str(CTD_DIR) not in sys.path:
             sys.path.insert(0, str(CTD_DIR))
         from inference import TextDetector
@@ -31,18 +32,8 @@ def _get_detector(config: PipelineConfig):
     return _detectors[key]
 
 
-def _imread(path: Path) -> np.ndarray:
-    img = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_COLOR)
-    if img is None:
-        raise ValueError(f"Impossible de lire l'image : {path}")
-    return img
-
-
-def _imwrite(path: Path, img: np.ndarray) -> None:
-    ok, buf = cv2.imencode(".png", img)
-    if not ok:
-        raise OSError(f"Impossible d'encoder l'image : {path}")
-    atomic_write_bytes(path, buf.tobytes())
+def override_path(overrides_dir: str | Path, stem: str, digest: str) -> Path:
+    return Path(overrides_dir) / f"{stem}_{digest[:12]}" / "exclude_mask.png"
 
 
 def _clamp(value, upper: int) -> int:
@@ -74,14 +65,15 @@ def detect_page(
     lang: str,
     config: PipelineConfig,
     detector=None,
+    overrides_dir: str | Path = ROOT / "overrides",
 ) -> Page:
     source, page_dir = Path(image_path), Path(page_dir)
-    img = _imread(source)
+    img = imread(source)
     height, width = img.shape[:2]
     digest = sha256_file(source)
 
     detector = detector or _get_detector(config)
-    # refine_mode : la valeur par d?faut amont est d?j? REFINEMASK_INPAINT
+    # refine_mode : la valeur par défaut amont est déjà REFINEMASK_INPAINT
     _, mask_refined, blk_list = detector(img, keep_undetected_mask=config.keep_undetected_mask)
 
     found: dict[str, tuple] = {}
@@ -115,15 +107,27 @@ def detect_page(
         regions=regions,
     )
 
-    _imwrite(page_dir / "mask.png", harden_mask(mask_refined, img, blk_list=blk_list))
+    override = override_path(overrides_dir, source.stem, digest)
+    exclude = imread(override, cv2.IMREAD_GRAYSCALE) if override.exists() else None
+    result = build_mask(mask_refined, regions, (height, width), config, exclude)
+    for region in regions:
+        if not result.pixels[region.id]:
+            region.status = "needs_review"  # rien à effacer : ne pas écrire par-dessus
+            region.review = [*region.review, "masque_vide"]
+        if region.id in result.cut_ids:
+            region.review = [*region.review, "texte_hors_support"]
+    page.review_zones = result.review_zones
+    imwrite(page_dir / "mask.png", result.mask)
+    if exclude is not None:
+        imwrite(page_dir / "exclude_mask.png", exclude)  # trace de ce qui a servi
     debug = img.copy()
     for region in regions:
-        _imwrite(crop_path(page_dir, region.id), crop(img, region.text_bbox, config.crop_pad))
+        imwrite(crop_path(page_dir, region.id), crop(img, region.text_bbox, config.crop_pad))
         x1, y1, x2, y2 = region.text_bbox
         cv2.rectangle(debug, (x1, y1), (x2, y2), (0, 200, 0), 2)
         cv2.putText(debug, str(region.order + 1), (x1 + 4, y1 + 22),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2, cv2.LINE_AA)
-    _imwrite(page_dir / "debug_detected.png", debug)
+    imwrite(page_dir / "debug_detected.png", debug)
     save_page(page, page_dir / "page.json")
     return page
 

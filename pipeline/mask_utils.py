@@ -1,111 +1,112 @@
-﻿from pathlib import Path
+"""Masque de texte contraint par les polygones de lignes du détecteur."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
 import cv2
 import numpy as np
 
+from config import PipelineConfig
+from schemas import Box, Region
 
-def _textline_support_mask(shape_hw: tuple[int, int], blk_list: list | None, pad: int = 6) -> np.ndarray:
-    h, w = shape_hw
-    support = np.zeros((h, w), dtype=np.uint8)
-    if not blk_list:
-        return support
 
-    for blk in blk_list:
-        lines = getattr(blk, "lines", None)
-        if lines:
-            for poly in lines:
-                pts = np.asarray(poly, dtype=np.int32).reshape(-1, 2)
-                if pts.shape[0] >= 3:
-                    x1, y1 = pts.min(axis=0)
-                    x2, y2 = pts.max(axis=0)
-                    cv2.rectangle(
-                        support,
-                        (max(0, int(x1) - pad), max(0, int(y1) - pad)),
-                        (min(w - 1, int(x2) + pad), min(h - 1, int(y2) + pad)),
-                        255,
-                        -1,
-                    )
-        else:
-            x1, y1, x2, y2 = [int(v) for v in blk.xyxy]
-            cv2.rectangle(
-                support,
-                (max(0, x1 - pad), max(0, y1 - pad)),
-                (min(w - 1, x2 + pad), min(h - 1, y2 + pad)),
-                255,
-                -1,
-            )
+@dataclass
+class MaskResult:
+    mask: np.ndarray                  # 0/255, jamais hors support
+    pixels: dict[str, int]            # pixels retenus par région
+    cut_ids: set[str]                 # régions dont le masque détecteur déborde
+    review_zones: list[Box]           # détections hors de tout support
+
+
+def _ellipse(radius: int) -> np.ndarray:
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+
+
+def region_support(region: Region, shape_hw: tuple[int, int], ratio: float) -> np.ndarray:
+    """Vrais polygones de lignes, dilatés selon la hauteur de chaque ligne."""
+    support = np.zeros(shape_hw, np.uint8)
+    x1, y1, x2, y2 = region.text_bbox
+    polygons = region.line_polygons or [[(x1, y1), (x2, y1), (x2, y2), (x1, y2)]]
+    for polygon in polygons:
+        points = np.array(polygon, np.int32)
+        line_height = min(cv2.minAreaRect(points)[1])  # largeur d'une colonne verticale
+        layer = np.zeros(shape_hw, np.uint8)
+        cv2.fillPoly(layer, [points], 255)
+        support |= cv2.dilate(layer, _ellipse(max(2, round(line_height * ratio))))
     return support
 
 
-def harden_mask(
-    mask_refined: np.ndarray | None,
-    img_bgr: np.ndarray,
-    blk_list: list | None = None,
+def supports_union(regions: list[Region], shape_hw: tuple[int, int], ratio: float) -> np.ndarray:
+    union = np.zeros(shape_hw, np.uint8)
+    for region in regions:
+        union |= region_support(region, shape_hw, ratio)
+    return union
+
+
+def _binarize(mask: np.ndarray, shape_hw: tuple[int, int], threshold: int) -> np.ndarray:
+    if mask.shape[:2] != shape_hw:
+        mask = cv2.resize(mask, (shape_hw[1], shape_hw[0]), interpolation=cv2.INTER_NEAREST)
+    return np.where(mask > threshold, 255, 0).astype(np.uint8)
+
+
+def build_mask(
+    detector_mask: np.ndarray,
+    regions: list[Region],
+    shape_hw: tuple[int, int],
+    config: PipelineConfig,
     exclude_mask: np.ndarray | None = None,
-    close_px: int = 5,
-    expand_px: int = 3,
-    min_area: int = 16,
-) -> np.ndarray:
-    """Durcissement générique de mask.png (sans règles codées en dur par page)."""
-    h, w = img_bgr.shape[:2]
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-
-    mask = np.zeros((h, w), dtype=np.uint8)
-    if mask_refined is not None:
-        m = (
-            mask_refined
-            if mask_refined.shape[:2] == (h, w)
-            else cv2.resize(mask_refined, (w, h), interpolation=cv2.INTER_NEAREST)
-        )
-        mask = (m > 40).astype(np.uint8) * 255
-
-    support = _textline_support_mask((h, w), blk_list, pad=6)
-    has_support = bool(np.any(support > 0))
-
-    # 1. Filtrage AVANT fermeture pour éviter de souder un décor à une bulle
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-    pre_clean = np.zeros((h, w), dtype=np.uint8)
-
-    for label_id in range(1, num_labels):
-        _, _, bw, bh, area = stats[label_id]
-        if area < min_area:
-            continue
-
-        comp = labels == label_id
-        comp_u8 = comp.astype(np.uint8) * 255
-
-        # Rejette les composantes très compactes/épaisses hors support texte (ex. motifs/nœuds)
-        extent = area / float(max(1, bw * bh))
-        if has_support:
-            overlap = float(np.count_nonzero(comp & (support > 0))) / float(area)
-            if overlap < 0.20 and extent > 0.55:
-                continue
-
-        vals = gray[comp]
-        # Garde si contraste franc (texte sombre ou blanc sur bandeau)
-        has_dark = float(np.mean(vals < 150)) >= 0.08
-        has_bright = float(np.mean(vals > 215)) >= 0.35
-        if not (has_dark or has_bright):
-            continue
-
-        pre_clean[comp] = 255
-
-    # 2. Fermeture légère pour relier les caractères d'une même ligne
-    if close_px > 1 and np.any(pre_clean > 0):
-        k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_px, close_px))
-        pre_clean = cv2.morphologyEx(pre_clean, cv2.MORPH_CLOSE, k_close, iterations=1)
-
-    # 3. Contour élargi contrôlé autour des zones retenues
-    if expand_px > 0 and np.any(pre_clean > 0):
-        k_exp = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (expand_px * 2 + 1, expand_px * 2 + 1))
-        pre_clean = cv2.dilate(pre_clean, k_exp, iterations=1)
-
-    # 4. Masque d'exclusion manuel optionnel (debug uniquement, jamais obligatoire)
+) -> MaskResult:
+    """masque = détecteur ∩ support, dilaté sans sortir du support, moins l'exclusion."""
+    raw = _binarize(detector_mask, shape_hw, config.mask_threshold)
+    protect = np.zeros(shape_hw, bool)
     if exclude_mask is not None:
-        ex = (
-            exclude_mask
-            if exclude_mask.shape[:2] == (h, w)
-            else cv2.resize(exclude_mask, (w, h), interpolation=cv2.INTER_NEAREST)
-        )
-        pre_clean[ex > 0] = 0
+        if exclude_mask.shape[:2] != shape_hw:
+            raise ValueError(f"exclude_mask {exclude_mask.shape[:2]} différent de la page {shape_hw}")
+        protect = exclude_mask > 127  # blanc = ne pas effacer
 
-    return pre_clean
+    supports = {r.id: region_support(r, shape_hw, config.support_dilate_ratio) for r in regions}
+    union = np.zeros(shape_hw, np.uint8)
+    final = np.zeros(shape_hw, np.uint8)
+    for support in supports.values():
+        union |= support
+        inside = raw & support
+        if config.mask_dilate_px:
+            inside = cv2.dilate(inside, _ellipse(config.mask_dilate_px)) & support
+        final |= inside
+    final[protect] = 0
+
+    outside = raw & ~union
+    outside[protect] = 0
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(outside, connectivity=8)
+    big = [i for i in range(1, count) if stats[i, cv2.CC_STAT_AREA] >= config.review_min_area]
+    zones = [
+        (int(x), int(y), int(x + w), int(y + h))
+        for x, y, w, h in (stats[i, :4] for i in big)
+    ]
+    big_pixels = np.isin(labels, big)
+    cut = {
+        rid for rid, support in supports.items()
+        if np.any(big_pixels & (cv2.dilate(support, _ellipse(3)) > 0))
+    }
+    pixels = {rid: int(np.count_nonzero(final & support)) for rid, support in supports.items()}
+    return MaskResult(final, pixels, cut, zones)
+
+
+def find_residue(
+    detector_mask: np.ndarray,
+    regions: list[Region],
+    config: PipelineConfig,
+    protect: np.ndarray | None = None,
+) -> set[str]:
+    """Régions effacées où le détecteur voit encore du texte sur l'image nettoyée."""
+    shape_hw = detector_mask.shape[:2]
+    raw = _binarize(detector_mask, shape_hw, config.mask_threshold)
+    if protect is not None:
+        raw[protect > 127] = 0
+    found = set()
+    for region in regions:
+        inside = raw & region_support(region, shape_hw, config.support_dilate_ratio)
+        stats = cv2.connectedComponentsWithStats(inside, connectivity=8)[2]
+        if np.any(stats[1:, cv2.CC_STAT_AREA] >= config.review_min_area):
+            found.add(region.id)
+    return found
