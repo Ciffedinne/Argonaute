@@ -45,7 +45,8 @@ FEW_SHOT_EXAMPLES = {
 
 
 def _load_glossary(source_lang: str, source_text: str = "") -> str:
-    glossary_path = Path(f"databases/glossaries/{source_lang}_fr.json")
+    root = Path(__file__).resolve().parent.parent
+    glossary_path = root / "databases" / "glossaries" / f"{source_lang}_fr.json"
     if not glossary_path.exists():
         return ""
     try:
@@ -177,7 +178,7 @@ def translate_lines(
     context: list[str] | None = None,
 ) -> list[str]:
     return [
-        translate_single(line, source_lang=source_lang)
+        translate_single(line, source_lang=source_lang, context=context)
         for line in lines
     ]
 
