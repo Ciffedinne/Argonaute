@@ -65,16 +65,6 @@ def clean_page(page: Page, image: Path, page_dir: Path, config: PipelineConfig) 
             region.review = [*region.review, "texte_residuel"]
 
 
-def export_legacy(page: Page, page_dir: Path) -> None:
-    """translations.json dérivé de page.json, pour typesetter.py jusqu'à l'étape 5."""
-    entries = [
-        {"index": r.order + 1, "id": r.id, "ocr": r.ocr,
-         "translation": r.fr, "bbox": list(r.text_bbox)}
-        for r in page.ordered() if r.status == "ok"
-    ]
-    atomic_write_text(page_dir / "translations.json",
-                      json.dumps(entries, ensure_ascii=False, indent=2) + "\n")
-
 
 def run(images: list[Path], lang: str, config: PipelineConfig,
         runs_root: Path = ROOT / "output" / "runs") -> Path:
@@ -101,9 +91,6 @@ def run(images: list[Path], lang: str, config: PipelineConfig,
             stage(page, image, page_dir)
             save_page(page, page_dir / "page.json")
 
-    for image in images:
-        page_dir = run_dir / image.stem
-        export_legacy(load_page(page_dir / "page.json", run_id=run_id, source_path=image), page_dir)
     return run_dir
 
 

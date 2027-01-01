@@ -127,8 +127,10 @@ def test_run_keeps_ids_from_detection_to_export(tmp_path, source, monkeypatch):
     page = s.load_page(page_dir / "page.json", run_id=run_dir.name, source_path=source)
     assert [r.text_bbox[0] for r in page.ordered()] == [120, 20]  # droite -> gauche
     assert all(r.ocr == r.id and r.fr == f"FR {r.id}" for r in page.regions)
-    exported = json.loads((page_dir / "translations.json").read_text(encoding="utf-8"))
-    assert [e["id"] for e in exported] == [r.id for r in page.ordered()]
+    ordered = page.ordered()
+    expected = [r.id for r in sorted(page.regions, key=lambda r: (-r.text_bbox[1], -r.text_bbox[0]))]
+    assert [r.id for r in ordered] == expected
+    assert all(r.status == "ok" and r.fr == f"FR {r.id}" for r in ordered)
     assert (run_dir / "config.json").exists()
     assert (cv2.imdecode(np.fromfile(page_dir / "cleaned.png", np.uint8), 1) == 255).all()
     assert all(r.review == [] for r in page.regions)
