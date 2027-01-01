@@ -1,4 +1,4 @@
-﻿import re
+import re
 import json
 import urllib.request
 from pathlib import Path
@@ -44,7 +44,7 @@ FEW_SHOT_EXAMPLES = {
 }
 
 
-def _load_glossary(source_lang: str) -> str:
+def _load_glossary(source_lang: str, source_text: str = "") -> str:
     glossary_path = Path(f"databases/glossaries/{source_lang}_fr.json")
     if not glossary_path.exists():
         return ""
@@ -52,10 +52,17 @@ def _load_glossary(source_lang: str) -> str:
         data = json.loads(glossary_path.read_text(encoding="utf-8-sig"))
         if not data:
             return ""
-        lines = [f"- {k} -> {v}" for k, v in data.items()]
+        entries = {}
+        for section in ("terms", "characters", "places"):
+            entries.update(data.get(section, {}))
+        lines = [f"- {k} -> {v}" for k, v in entries.items() if not source_text or k in source_text]
+        if data.get("notes"):
+            lines.append(f"Consigne : {data['notes']}")
+        if not lines:
+            return ""
         return "Glossaire à respecter :\n" + "\n".join(lines) + "\n"
     except Exception as e:
-        print(f"[AVERTISSEMENT] Glossaire ignoré ({glossary_path}) : {e}")
+        print(f"[AVERTISSEMENT] Glossaire ignor? ({glossary_path}) : {e}")
         return ""
 
 
@@ -157,6 +164,8 @@ def translate_single(
         if result and not CJK_PATTERN.search(result):
             return result
 
+    if result and CJK_PATTERN.search(result):
+        return ""
     return result
 
 
