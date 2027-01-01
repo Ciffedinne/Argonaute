@@ -1,194 +1,246 @@
-﻿from __future__ import annotations
+"""Recomposition FR à partir de page.json : écrit final.png dans le dossier de la page."""
+from __future__ import annotations
 
 import argparse
-import json
-import re
 from pathlib import Path
+
+import cv2
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-DEFAULT_FONTS = [
-    Path("assets/fonts/CCWildWords-Roman.ttf"),
-    Path("assets/fonts/AnimeAce.ttf"),
-    Path("C:/Windows/Fonts/arial.ttf"),
-    Path("C:/Windows/Fonts/calibri.ttf"),
+from config import ROOT, PipelineConfig
+from image_io import imread, imwrite
+from mask_utils import region_support
+from schemas import IntegrityError, Page, Region, load_page, save_page
+
+OVERFLOW = "debordement"
+NOT_ERASED = "non_efface"
+NBSP = "\u00a0"
+FONT_CANDIDATES = [
+    ROOT / "assets" / "fonts" / "comic.ttf",
+    Path("C:/Windows/Fonts/comicbd.ttf"),
+    Path("C:/Windows/Fonts/arialbd.ttf"),
+    Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
 ]
 
 
-def _load_font(size: int, font_path: Path | None = None) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    candidates = [font_path] if font_path else []
-    candidates.extend(DEFAULT_FONTS)
-    for p in candidates:
-        if p and p.exists():
-            try:
-                return ImageFont.truetype(str(p), size=size)
-            except Exception:
-                continue
-    return ImageFont.load_default()
+def find_font(configured: str) -> Path:
+    if configured:
+        path = ROOT / configured
+        if not path.exists():
+            raise FileNotFoundError(f"Police introuvable : {path}")
+        return path
+    for path in FONT_CANDIDATES:
+        if path.exists():
+            return path
+    raise FileNotFoundError("Aucune police trouvée : renseigner font_path dans la config")
 
 
-def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, max_w: int) -> list[str]:
-    words = text.split()
-    if not words:
-        return []
+def french_spaces(text: str) -> str:
+    text = " ".join(text.split())
+    for mark in "!?:;»":
+        text = text.replace(f" {mark}", f"{NBSP}{mark}")
+    return text.replace("« ", f"«{NBSP}")
+
+
+def wrap(text: str, font, max_width: int) -> list[str] | None:
     lines: list[str] = []
-    current = words[0]
-    for w in words[1:]:
-        trial = f"{current} {w}"
-        bbox = draw.textbbox((0, 0), trial, font=font)
-        if (bbox[2] - bbox[0]) <= max_w:
-            current = trial
+    for word in text.split(" "):
+        if font.getlength(word) > max_width:
+            return None
+        if lines and font.getlength(f"{lines[-1]} {word}") <= max_width:
+            lines[-1] = f"{lines[-1]} {word}"
         else:
-            lines.append(current)
-            current = w
-    lines.append(current)
+            lines.append(word)
     return lines
 
 
-def _fit_font_and_lines(
-    draw: ImageDraw.ImageDraw,
-    text: str,
-    box_w: int,
-    box_h: int,
-    font_path: Path | None = None,
-    max_size: int = 28,
-    min_size: int = 11,
-) -> tuple[ImageFont.ImageFont, list[str]]:
-    pad = 8
-    avail_w = max(24, box_w - pad * 2)
-    avail_h = max(20, box_h - pad * 2)
+def fit(text: str, box, font_path: Path, sizes: range, stroke_ratio: float):
+    x1, y1, x2, y2 = box
+    margin = max(2, round(min(x2 - x1, y2 - y1) * 0.08))
+    width, height = max(12, x2 - x1 - 2 * margin), max(12, y2 - y1 - 2 * margin)
+    ranges = [sizes]
+    if sizes.stop > 9:
+        ranges.append(range(max(8, sizes.stop - 1), 7, -1))
+    for r in ranges:
+        for size in r:
+            font = ImageFont.truetype(str(font_path), size)
+            stroke = 0 if size <= 9 else round(size * stroke_ratio)
+            lines = wrap(text, font, max(8, width - 2 * stroke))
+            line_height = round(size * 1.15)
+            if lines and len(lines) * line_height + 2 * stroke <= height:
+                return font, lines, line_height, stroke
+    return None
 
-    chosen_font = _load_font(min_size, font_path)
-    chosen_lines = _wrap_text(draw, text, chosen_font, avail_w)
 
-    for size in range(max_size, min_size - 1, -1):
-        font = _load_font(size, font_path)
-        lines = _wrap_text(draw, text, font, avail_w)
-        if not lines:
+def _overlap(a, b) -> bool:
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def grow_box(img: np.ndarray, box, obstacles: list, max_grow: float = 1.6):
+    height, width = img.shape[:2]
+    x1, y1, x2, y2 = [int(v) for v in box]
+    x1 = max(0, min(width - 2, x1))
+    y1 = max(0, min(height - 2, y1))
+    x2 = max(x1 + 1, min(width, x2))
+    y2 = max(y1 + 1, min(height, y2))
+    background = np.median(img[y1:y2, x1:x2].reshape(-1, 3), axis=0)
+
+    def uniform(pixels) -> bool:
+        if pixels.size == 0:
+            return False
+        diff = np.abs(pixels.astype(np.int16) - background).max(axis=-1)
+        return bool((diff <= 20).mean() >= 0.94)
+
+    flat = uniform(img[y1:y2, x1:x2])
+    limit_x = int(max(x2 - x1, y2 - y1) * max_grow)
+    limit_y = int(max(24, (y2 - y1) * 0.45))
+    bounds = (
+        max(0, x1 - limit_x),
+        max(0, y1 - limit_y),
+        min(width, x2 + limit_x),
+        min(height, y2 + limit_y),
+    )
+    current, step = [x1, y1, x2, y2], 4
+    for sides in ((0, 2), (1, 3)):
+        grown = True
+        while grown:
+            grown = False
+            for side in sides:
+                new = current.copy()
+                new[side] += -step if side < 2 else step
+                if new[0] < bounds[0] or new[1] < bounds[1] or new[2] > bounds[2] or new[3] > bounds[3]:
+                    continue
+                strip = new.copy()
+                strip[(side + 2) % 4] = current[side]
+                if any(_overlap(strip, other) for other in obstacles):
+                    continue
+                if uniform(img[strip[1]:strip[3], strip[0]:strip[2]]):
+                    current, grown = new, True
+    return tuple(current), background, flat
+
+
+def _draw(canvas: Image.Image, box, layout, background) -> None:
+    font, lines, line_height, stroke = layout
+    x1, y1, x2, y2 = box
+    luminance = float(background @ np.array([0.114, 0.587, 0.299]))
+    fill, outline = ((0, 0, 0), (255, 255, 255)) if luminance > 128 else ((255, 255, 255), (0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    y = y1 + (y2 - y1 - len(lines) * line_height) // 2
+    for line in lines:
+        draw.text(((x1 + x2) / 2, y + line_height / 2), line, font=font, fill=fill,
+                  anchor="mm", stroke_width=stroke, stroke_fill=outline)
+        y += line_height
+
+
+def render_page(
+    page: Page,
+    source: np.ndarray,
+    cleaned: np.ndarray,
+    erase_mask: np.ndarray,
+    config: PipelineConfig,
+) -> tuple[np.ndarray, dict[str, tuple], dict[str, str]]:
+    shape = (page.size[1], page.size[0])
+    for name, img in (("source", source), ("cleaned", cleaned), ("erase_mask", erase_mask)):
+        if img.shape[:2] != shape:
+            raise IntegrityError(f"{name} : taille {img.shape[:2]} au lieu de {shape}")
+
+    font_path = find_font(getattr(config, "font_path", "") or getattr(config, "font", ""))
+    max_size = max(12, round(page.size[0] * getattr(config, "max_font_ratio", 0.06)))
+    min_size = max(10, round(page.size[0] * getattr(config, "min_font_ratio", 0.025)))
+    sizes = range(max_size, min_size - 1, -1)
+
+    wanted: list[Region] = [r for r in page.ordered() if r.status == "ok" and r.fr.strip()]
+    base = cleaned.copy()
+    layouts: dict[str, tuple] = {}
+    refused: dict[str, str] = {}
+    for region in wanted:
+        support = region_support(region, shape, config.support_dilate_ratio) > 0
+        if not np.any(erase_mask[support]):
+            refused[region.id] = NOT_ERASED
             continue
-        line_h = int(size * 1.25)
-        total_h = len(lines) * line_h
-        max_line_w = max((draw.textbbox((0, 0), ln, font=font)[2] - draw.textbbox((0, 0), ln, font=font)[0]) for ln in lines)
-        if total_h <= avail_h and max_line_w <= avail_w:
-            return font, lines
-
-    return chosen_font, chosen_lines
-
-
-def _find_boxes_from_bubbles_dir(bubbles_dir: Path, img_size: tuple[int, int]) -> dict[int, tuple[int, int, int, int]]:
-    """Repli léger : si translations.json n'a pas de xyxy, cherche les crop sizes dans bubbles_dir."""
-    boxes: dict[int, tuple[int, int, int, int]] = {}
-    for p in sorted(bubbles_dir.glob("bubble_*.png")):
-        m = re.search(r"bubble_(\d+)", p.stem)
-        if not m:
+        obstacles = [r.text_bbox for r in page.regions if r.id != region.id]
+        obstacles += page.review_zones + [box for box, _, _ in layouts.values()]
+        layout = None
+        if not any(_overlap(region.text_bbox, box) for box, _, _ in layouts.values()):
+            box, background, flat = grow_box(cleaned, region.text_bbox, obstacles)
+            if (box[2] - box[0]) < 68 and (box[3] - box[1]) >= 28:
+                ys, xs = np.where(support)
+                if xs.size >= 16:
+                    sx1, sx2 = int(xs.min()), int(xs.max())
+                    sy1, sy2 = int(ys.min()), int(ys.max())
+                    cand = [
+                        max(0, min(box[0], sx1 - 16)),
+                        max(0, min(box[1], sy1 - 8)),
+                        min(page.size[0], max(box[2], sx2 + 16)),
+                        min(page.size[1], max(box[3], sy2 + 8)),
+                    ]
+                    if (cand[2] - cand[0]) > (box[2] - box[0]) and not any(_overlap(cand, o) for o in obstacles):
+                        box = tuple(cand)
+            if (box[2] - box[0]) < 68 and (box[3] - box[1]) >= 28:
+                ys, xs = np.where(support)
+                if xs.size >= 16:
+                    sx1, sx2 = int(xs.min()), int(xs.max())
+                    sy1, sy2 = int(ys.min()), int(ys.max())
+                    cand = [
+                        max(0, min(box[0], sx1 - 16)),
+                        max(0, min(box[1], sy1 - 8)),
+                        min(page.size[0], max(box[2], sx2 + 16)),
+                        min(page.size[1], max(box[3], sy2 + 8)),
+                    ]
+                    if (cand[2] - cand[0]) > (box[2] - box[0]) and not any(_overlap(cand, o) for o in obstacles):
+                        box = tuple(cand)
+            stroke_ratio = 0.0 if flat else 0.1
+            layout = fit(french_spaces(region.fr), box, font_path, sizes, stroke_ratio)
+        if layout is None:
+            refused[region.id] = OVERFLOW
+            restore = support & (erase_mask > 0)
+            base[restore] = source[restore]
             continue
-        idx = int(m.group(1))
-        try:
-            with Image.open(p) as im:
-                bw, bh = im.size
-            # Position approximative conservée si aucune bbox complète n'est stockée
-            boxes[idx] = (0, 0, bw, bh)
-        except Exception:
-            continue
-    return boxes
+        layouts[region.id] = (box, layout, background)
+
+    canvas = Image.fromarray(cv2.cvtColor(base, cv2.COLOR_BGR2RGB))
+    for box, layout, background in layouts.values():
+        _draw(canvas, box, layout, background)
+    result = cv2.cvtColor(np.asarray(canvas), cv2.COLOR_RGB2BGR)
+    return result, {rid: item[0] for rid, item in layouts.items()}, refused
 
 
 def typeset_page(
-    cleaned_path: str | Path,
-    translations_json: str | Path,
-    output_path: str | Path,
-    *,
-    font_path: str | Path | None = None,
-    max_font_size: int = 26,
-    min_font_size: int = 11,
-) -> Path:
-    img_p = Path(cleaned_path)
-    json_p = Path(translations_json)
-    out_p = Path(output_path)
-
-    if not img_p.exists():
-        raise FileNotFoundError(f"Image nettoyée introuvable : {img_p}")
-    if not json_p.exists():
-        raise FileNotFoundError(f"translations.json introuvable : {json_p}")
-
-    img = Image.open(img_p).convert("RGB")
-    draw = ImageDraw.Draw(img)
-    w, h = img.size
-
-    entries = json.loads(json_p.read_text(encoding="utf-8"))
-    fp = Path(font_path) if font_path else None
-    fallback_boxes = _find_boxes_from_bubbles_dir(json_p.parent, (w, h))
-
-    for i, item in enumerate(entries, start=1):
-        text = (item.get("translation") or "").strip()
-        if not text:
-            continue
-        idx = int(item.get("index", i))
-        bbox = item.get("bbox") or item.get("xyxy")
-
-        if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
-            x1, y1, x2, y2 = [int(v) for v in bbox]
-        else:
-            # Repli propre si translations.json ne contient que index/image/translation
-            _, _, bw, bh = fallback_boxes.get(idx, (0, 0, w // 2, h // 6))
-            x1 = max(12, (w - bw) // 2)
-            y1 = max(12, min(h - bh - 12, (i - 1) * (h // max(1, len(entries)))))
-            x2 = min(w - 12, x1 + max(120, bw))
-            y2 = min(h - 12, y1 + max(60, bh))
-
-        box_w = max(40, x2 - x1)
-        box_h = max(30, y2 - y1)
-        font, lines = _fit_font_and_lines(
-            draw,
-            text,
-            box_w,
-            box_h,
-            font_path=fp,
-            max_size=max_font_size,
-            min_size=min_font_size,
-        )
-
-        line_h = int(getattr(font, "size", min_font_size) * 1.25)
-        total_h = len(lines) * line_h
-        cur_y = y1 + max(4, (box_h - total_h) // 2)
-
-        for ln in lines:
-            tb = draw.textbbox((0, 0), ln, font=font)
-            lw = tb[2] - tb[0]
-            cur_x = x1 + max(4, (box_w - lw) // 2)
-            draw.text(
-                (cur_x, cur_y),
-                ln,
-                font=font,
-                fill=(15, 15, 15),
-                stroke_width=3,
-                stroke_fill=(255, 255, 255),
-            )
-            cur_y += line_h
-
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    img.save(out_p)
-    return out_p
+    source_path: str | Path,
+    page_dir: str | Path,
+    config: PipelineConfig | None = None,
+) -> tuple[Path, dict[str, str]]:
+    page_dir = Path(page_dir).resolve()
+    run_dir = page_dir.parent
+    if config is None:
+        config = PipelineConfig.load(run_dir / "config.json")
+    page = load_page(page_dir / "page.json", run_id=run_dir.name, source_path=source_path)
+    result, _, refused = render_page(
+        page,
+        imread(source_path),
+        imread(page_dir / "cleaned.png"),
+        imread(page_dir / "erase_mask.png", cv2.IMREAD_GRAYSCALE),
+        config,
+    )
+    output = page_dir / "final.png"
+    imwrite(output, result)
+    for region in page.regions:
+        flags = [f for f in region.review if f not in (OVERFLOW, NOT_ERASED)]
+        region.review = flags + ([refused[region.id]] if region.id in refused else [])
+    save_page(page, page_dir / "page.json")
+    return output, refused
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Typesetting FR sur planche manga nettoyée.")
-    parser.add_argument("cleaned_image")
-    parser.add_argument("translations_json")
-    parser.add_argument("output_image")
-    parser.add_argument("--font", default=None)
-    parser.add_argument("--max-size", type=int, default=26)
-    parser.add_argument("--min-size", type=int, default=11)
+    parser = argparse.ArgumentParser(description="Recompose une page d'un run.")
+    parser.add_argument("source", help="image d'origine")
+    parser.add_argument("page_dir", help="output/runs/<run_id>/<page>")
     args = parser.parse_args()
-
-    out = typeset_page(
-        args.cleaned_image,
-        args.translations_json,
-        args.output_image,
-        font_path=args.font,
-        max_font_size=args.max_size,
-        min_font_size=args.min_size,
-    )
-    print(f"OK -> {out}")
+    output, refused = typeset_page(args.source, args.page_dir)
+    print(f"OK -> {output}")
+    for rid, reason in refused.items():
+        print(f"  à relire : {rid} ({reason})")
 
 
 if __name__ == "__main__":
