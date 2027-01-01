@@ -18,7 +18,7 @@ from mask_utils import find_residue, leftover_ink, supports_union
 from ocr import extract_text
 from schemas import (Page, apply_translations, atomic_write_text, load_page,
                      new_run_id, save_page)
-from translator import translate_single
+from translator import missing_names, translate_single
 
 HAS_WORD_CHAR = re.compile(
     r"[A-Za-zÀ-ÖØ-öø-ÿ\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]"
@@ -33,14 +33,30 @@ def ocr_page(page: Page, page_dir: Path) -> None:
 
 
 def translate_regions(page: Page, config: PipelineConfig) -> None:
+    """Traduit dans l'ordre de lecture, avec les répliques voisines de la page en contexte."""
     wanted = page.translatable_ids()
-    items = [
-        (r.id, translate_single(
-            r.ocr, source_lang=page.lang, model=config.llm_model,
-            temperature=config.llm_temperature, max_retries=config.llm_max_retries))
-        for r in page.ordered() if r.id in wanted
-    ]
+    regions = [r for r in page.ordered() if r.id in wanted]
+    window = config.llm_context_lines
+    history: list[tuple[str, str]] = []
+    items = []
+    for index, region in enumerate(regions):
+        french = translate_single(
+            region.ocr, source_lang=page.lang, model=config.llm_model,
+            temperature=config.llm_temperature, max_retries=config.llm_max_retries,
+            seed=config.llm_seed, num_ctx=config.llm_num_ctx, timeout=config.llm_timeout,
+            context=history[-window:] if window else None,
+            following=[r.ocr for r in regions[index + 1:index + 2]] if window else None)
+        items.append((region.id, french))
+        if french:
+            history.append((region.ocr, french))
     apply_translations(page, items)
+    for region in regions:
+        flags = [f for f in region.review if f not in ("traduction_rejetee", "glossaire")]
+        if not region.fr:
+            flags.append("traduction_rejetee")
+        elif missing_names(region.ocr, region.fr, page.lang):
+            flags.append("glossaire")
+        region.review = flags
 
 
 def clean_page(page: Page, image: Path, page_dir: Path, config: PipelineConfig) -> None:

@@ -56,10 +56,20 @@ def min_side(width: int, config: PipelineConfig) -> int:
     return min(config.min_region_size, max(6, round(width * 0.012)))
 
 
-def _reading_key(bbox, height: int, lang: str, ratio: float):
-    band = max(1, int(height * ratio))
+def _reading_key(bbox, size: tuple[int, int], rtl: bool, ratio: float):
+    width, height = size
+    # Bande plafonnée par la largeur : sur un webtoon très haut, l'ordre reste de haut en bas.
+    band = max(1, int(min(height, width * 1.5) * ratio))
     center_x = (bbox[0] + bbox[2]) / 2
-    return (bbox[1] // band, -center_x if lang in ("ja", "zh") else center_x)
+    return (bbox[1] // band, -center_x if rtl else center_x)
+
+
+def right_to_left(lang: str, blocks) -> bool:
+    """JA : droite à gauche. ZH : seulement si la page est surtout en colonnes. KO/EN : non."""
+    if lang == "ja":
+        return True
+    vertical = sum(bool(getattr(b, "vertical", False)) for b in blocks)
+    return lang == "zh" and vertical * 2 > len(blocks)
 
 
 def detect_page(
@@ -88,9 +98,10 @@ def detect_page(
             continue
         found[region_id(digest, bbox, polygons)] = (bbox, polygons, blk)
 
+    rtl = right_to_left(lang, [blk for _, _, blk in found.values()])
     ranked = sorted(
         found.items(),
-        key=lambda kv: _reading_key(kv[1][0], height, lang, config.reading_band_ratio),
+        key=lambda kv: _reading_key(kv[1][0], (width, height), rtl, config.reading_band_ratio),
     )
     regions = [
         Region(

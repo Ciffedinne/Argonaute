@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 from pathlib import Path
 
 import cv2
@@ -40,6 +41,7 @@ def find_font(configured: str) -> Path:
 
 def french_spaces(text: str) -> str:
     text = " ".join(text.split())
+    text = re.sub(r"(?<=[^\W\d_])([!?]+)", rf"{NBSP}\1", text)  # « Quoi?! » -> « Quoi ?! »
     for mark in "!?:;»":
         text = text.replace(f" {mark}", f"{NBSP}{mark}")
     return text.replace("« ", f"«{NBSP}")

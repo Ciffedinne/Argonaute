@@ -42,6 +42,10 @@ class PipelineConfig(BaseModel):
     llm_model: str = "qwen2.5:14b"
     llm_temperature: float = Field(0.1, ge=0, le=2)
     llm_max_retries: int = Field(3, ge=0)
+    llm_seed: int = 42
+    llm_num_ctx: int = Field(4096, ge=512)
+    llm_timeout: int = Field(120, gt=0)
+    llm_context_lines: int = Field(3, ge=0)  # répliques précédentes fournies ; 0 = aucun contexte
 
     def resolve(self, relative: str) -> Path:
         """Chemin absolu, indépendant du dossier courant."""

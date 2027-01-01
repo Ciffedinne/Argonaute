@@ -18,6 +18,6 @@ def test_translate_single_rejects_cjk(monkeypatch):
     monkeypatch.setattr(
         translator,
         "_call_ollama",
-        lambda prompt, temperature=0.1, model=None: "Bonjour \u4f60\u597d",
+        lambda prompt, **_: "Bonjour \u4f60\u597d",
     )
     assert translator.translate_single("\u4f60\u597d", source_lang="zh", max_retries=1) == ""

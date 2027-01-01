@@ -134,3 +134,16 @@ def test_run_keeps_ids_from_detection_to_export(tmp_path, source, monkeypatch):
     assert (run_dir / "config.json").exists()
     assert (cv2.imdecode(np.fromfile(page_dir / "cleaned.png", np.uint8), 1) == 255).all()
     assert all(r.review == [] for r in page.regions)
+
+
+def test_reading_order_depends_on_language_and_layout():
+    import detector
+
+    columns = [type("B", (), {"vertical": True})()] * 2
+    rows = [type("B", (), {"vertical": False})()] * 2
+    assert detector.right_to_left("ja", rows) and detector.right_to_left("zh", columns)
+    assert not detector.right_to_left("zh", rows) and not detector.right_to_left("ko", columns)
+    # webtoon très haut : la bulle du dessus passe avant, même située à droite
+    top, low = (500, 100, 600, 200), (100, 900, 200, 1000)
+    keys = [detector._reading_key(b, (800, 12000), False, 0.22) for b in (top, low)]
+    assert keys[0] < keys[1]

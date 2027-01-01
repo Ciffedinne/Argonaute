@@ -4,7 +4,7 @@
     "实战": "combat réel"
   },
   "characters": {
-    "进": "Jin"
+    "进": {"fr": "Jin", "not_in": ["进攻", "进行", "进步", "进入", "进一步", "前进"]}
   },
   "places": {},
   "notes": "Manhua : français naturel et concis."

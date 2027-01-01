@@ -13,7 +13,8 @@ from detector import min_side
 from layout import fit_area, usable_area
 from mask_utils import leftover_ink
 from schemas import Page, Region, load_page, region_id, sha256_file
-from typesetter import NOT_ERASED, OVERFLOW, find_font, render_page, typeset_page
+from typesetter import (NOT_ERASED, OVERFLOW, find_font, french_spaces, render_page,
+                        typeset_page)
 
 SHA = "0" * 64
 RUN = "20270101T000000Z-abcdef"
@@ -180,3 +181,19 @@ def test_small_text_is_kept_on_small_pages():
     config = PipelineConfig()
     assert min_side(422, config) <= 8      # « GOSH » mesure 9 px de haut sur 422 px de large
     assert min_side(1600, config) == config.min_region_size
+
+
+def test_lines_share_one_axis_and_ignore_the_bubble_tail():
+    area = np.zeros((420, 400), np.uint8)
+    cv2.ellipse(area, (200, 180), (110, 120), 0, 0, 360, 1, -1)
+    cv2.fillPoly(area, [np.array([[230, 270], [270, 260], [360, 410]])], 1)  # queue
+    layout = fit_area("Je ne pense pas que ce soit un niveau ordinaire.", area > 0,
+                      find_font(""), 10, 30, 0.0)
+    xs = {x for _, x, _ in layout.lines}
+    assert len(xs) == 1 and abs(xs.pop() - 200) <= 6
+    middle = (layout.lines[0][2] + layout.lines[-1][2]) / 2
+    assert abs(middle - 180) <= 25
+
+
+def test_french_spaces_before_glued_marks():
+    assert french_spaces("Quoi?! Non !") == "Quoi\u00a0?! Non\u00a0!"

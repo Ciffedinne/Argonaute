@@ -90,7 +90,8 @@ def footprint_area(cleaned: np.ndarray, support: np.ndarray, others: np.ndarray,
         return np.zeros_like(support)
     x1, x2, y1, y2 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
     dark = cleaned.max(axis=2) < 96
-    reach = round((x2 - x1) * 0.2)  # léger élargissement, arrêté par un trait de case
+    wide = x2 - x1  # léger élargissement, davantage pour une colonne étroite ; un trait l'arrête
+    reach = round(max(wide * 0.2, min(wide * 0.75, ((y2 - y1) * 0.7 - wide) / 2)))
     left, right = x1, x2
     while left > max(0, x1 - reach) and dark[y1:y2, left - 1].mean() < 0.5:
         left -= 1
@@ -127,7 +128,18 @@ def _run(columns: np.ndarray, cx: int) -> tuple[int, int] | None:
     return min(runs, key=lambda r: (max(r[0] - cx, cx - r[1] + 1, 0), r[0] - r[1]))
 
 
-def _compose(words, font, area, cx, top, count, line_height, stroke, hyphenate):
+def _axis(area: np.ndarray) -> tuple[int, int]:
+    """Centre du corps de la zone : la queue d'une bulle ne décale pas le texte."""
+    framed = np.pad(area.astype(np.uint8), 1)
+    depth = cv2.distanceTransform(framed, cv2.DIST_L2, 5)[1:-1, 1:-1]
+    core = (depth >= 0.4 * depth.max()) & area
+    _, labels, stats, centres = cv2.connectedComponentsWithStats(core.astype(np.uint8))
+    x, y = centres[1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])]
+    return round(float(x)), round(float(y))
+
+
+def _compose(words, font, area, cx, top, count, line_height, stroke, hyphenate,
+             centred=False, limit=None):
     pending, lines = list(words), []
     for index in range(count):
         y = top + index * line_height
@@ -136,7 +148,14 @@ def _compose(words, font, area, cx, top, count, line_height, stroke, hyphenate):
         run = _run(area[y:y + line_height].all(axis=0), cx)
         if run is None:
             return None
-        room = run[1] - run[0] - 2 * stroke
+        if centred:  # toutes les lignes sur le même axe
+            x = cx
+            room = 2 * min(cx - run[0], run[1] - cx) - 2 * stroke
+        else:
+            x = (run[0] + run[1]) / 2
+            room = run[1] - run[0] - 2 * stroke
+        if limit:
+            room = min(room, limit)
         text = ""
         while pending:
             candidate = f"{text} {pending[0]}" if text else pending[0]
@@ -152,22 +171,37 @@ def _compose(words, font, area, cx, top, count, line_height, stroke, hyphenate):
             break
         if not text:
             return None
-        lines.append((text, (run[0] + run[1]) / 2, y + line_height / 2))
+        lines.append((text, x, y + line_height / 2))
         if not pending:
             return lines if index == count - 1 else None
     return None
 
 
+def _balance(lines, words, font, area, cx, top, line_height, stroke, hyphenate, centred):
+    """Même nombre de lignes, longueurs plus régulières, sans césure supplémentaire."""
+    if len(lines) < 2:
+        return lines
+    widest = max(font.getlength(t) for t, _, _ in lines)
+    cuts = sum(t.endswith("-") for t, _, _ in lines)
+    for factor in (0.6, 0.7, 0.8, 0.9):
+        other = _compose(words, font, area, cx, top, len(lines), line_height, stroke,
+                         hyphenate, centred, widest * factor)
+        if other and sum(t.endswith("-") for t, _, _ in other) <= cuts:
+            return other
+    return lines
+
+
 def fit_area(text: str, area: np.ndarray, font_path, min_size: int, max_size: int,
              stroke_ratio: float, halo: bool = False,
              floor: int = 8) -> Layout | None:
-    ys, xs = np.nonzero(area)
+    ys, _ = np.nonzero(area)
     words = [w for w in text.split(" ") if w]  # conserve les espaces insécables
-    if not xs.size or not words:
+    if not ys.size or not words:
         return None
-    cx, cy = int(xs.mean()), int(ys.mean())
+    cx, cy = _axis(area)
     floor = min(floor, min_size)
-    def largest(high: int, low: int, hyphenate: bool) -> Layout | None:
+
+    def largest(high: int, low: int, hyphenate: bool, centred: bool) -> Layout | None:
         for size in range(high, low - 1, -1):
             font = ImageFont.truetype(str(font_path), size)
             if halo:  # liseré toujours présent ; ceux de deux lignes peuvent se toucher
@@ -179,10 +213,14 @@ def fit_area(text: str, area: np.ndarray, font_path, min_size: int, max_size: in
             most = (ys.max() - ys.min() + 1) // line_height
             for count in range(1, most + 1):
                 middle = cy - count * line_height // 2
-                for shift in (0, -line_height // 2, line_height // 2):
-                    lines = _compose(words, font, area, cx, middle + shift, count,
-                                     line_height, stroke, hyphenate)
+                for shift in (0, -line_height // 4, line_height // 4,
+                              -line_height // 2, line_height // 2):
+                    top = middle + shift
+                    lines = _compose(words, font, area, cx, top, count,
+                                     line_height, stroke, hyphenate, centred)
                     if lines:
+                        lines = _balance(lines, words, font, area, cx, top, line_height,
+                                         stroke, hyphenate, centred)
                         spans = [(x - font.getlength(t) / 2, x + font.getlength(t) / 2)
                                  for t, x, _ in lines]
                         box = (int(min(a for a, _ in spans)) - stroke,
@@ -192,9 +230,16 @@ def fit_area(text: str, area: np.ndarray, font_path, min_size: int, max_size: in
                         return Layout(font, lines, stroke, box)
         return None
 
+    def aligned(high: int, low: int, hyphenate: bool) -> Layout | None:
+        """Préfère l'axe commun, sauf s'il coûte plus de 10 % de corps."""
+        centred = largest(high, low, hyphenate, True)
+        if centred:
+            low = int(centred.font.size / 0.9) + 1
+        return largest(high, low, hyphenate, False) or centred
+
     for high, low in ((max_size, min_size), (min_size - 1, floor)):
-        plain = largest(high, low, False)
-        broken = largest(high, low, True)
+        plain = aligned(high, low, False)
+        broken = aligned(high, low, True)
         if plain and (not broken or broken.font.size < plain.font.size * HYPHEN_GAIN):
             return plain
         if broken:
