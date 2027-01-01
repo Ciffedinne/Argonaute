@@ -1,5 +1,11 @@
-﻿{
-  "进": "Jin",
-  "前卫": "avant-garde",
-  "实战": "combat réel"
+{
+  "terms": {
+    "前卫": "avant-garde",
+    "实战": "combat réel"
+  },
+  "characters": {
+    "进": "Jin"
+  },
+  "places": {},
+  "notes": "Manhua : français naturel et concis."
 }
